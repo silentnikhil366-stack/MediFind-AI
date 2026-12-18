@@ -14,15 +14,18 @@ from starlette.routing import Route
 from admin.dashboard import get_admin_overview_metrics
 from authentication.admin_auth import (
     authenticate_admin_by_email_with_otp,
+    authenticate_admin_direct,
     authenticate_admin_with_otp,
     create_super_admin_invitation,
     get_pending_admin_registrations,
     register_admin_account,
+    register_admin_direct,
     request_admin_login_otp_by_email,
     request_admin_otp,
     request_forgot_password_otp_by_email,
     request_registration_otp,
     reset_admin_password_by_email_with_otp,
+    reset_admin_password_direct,
     reset_admin_password_with_otp,
     revoke_admin_jwt,
     setup_admin_account,
@@ -32,14 +35,14 @@ from authentication.admin_auth import (
     verify_registration_otp,
 )
 from authentication.otp_service import get_otp_provider_status
-from database.db import fetch_all
+from database.db import DatabaseConnectionError, fetch_all, validate_db_connection
 from database.sample_data import seed_demo_data
 from database.schema import init_db
 from utils.config import get_cors_origins, get_env, get_env_bool, load_dotenv_file
 
 
 class SecurityHeadersAndHttpsMiddleware(BaseHTTPMiddleware):
-    """Apply strict security headers and enforce HTTPS outside localhost when ENFORCE_HTTPS=true."""
+    """Apply strict security headers, DB recovery/error handling & optional HTTPS enforcement."""
 
     async def dispatch(self, request: Request, call_next):
         enforce_https = get_env_bool("ENFORCE_HTTPS", False)
@@ -48,11 +51,28 @@ class SecurityHeadersAndHttpsMiddleware(BaseHTTPMiddleware):
         if enforce_https and host not in ("localhost", "127.0.0.1", "testserver") and proto != "https":
             return JSONResponse({"message": "HTTPS is required in production."}, status_code=403)
 
-        response = await call_next(request)
+        if getattr(request.app.state, "db_init_error", None) and request.url.path not in ("/api/health", "/api/db/health"):
+            try:
+                load_dotenv_file()
+                init_db()
+                seed_demo_data()
+                request.app.state.db_init_error = None
+            except DatabaseConnectionError as exc:
+                request.app.state.db_init_error = str(exc)
+                return JSONResponse(
+                    {"status": "error", "message": str(exc)},
+                    status_code=503,
+                )
+
+        try:
+            response = await call_next(request)
+        except DatabaseConnectionError as exc:
+            return JSONResponse({"status": "error", "message": str(exc)}, status_code=503)
+
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-        if request.url.path.startswith("/api/admin"):
+        if request.url.path.startswith("/api/"):
             response.headers["Cache-Control"] = "no-store"
         if proto == "https":
             response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
@@ -96,12 +116,21 @@ def _require_admin_jwt(request: Request) -> tuple[Optional[dict[str, Any]], Opti
 
 
 async def health_endpoint(request: Request) -> JSONResponse:
-    """Return API status and non-secret SMS/Email provider readiness."""
+    """Return API status, primary database health, and optional OTP provider readiness."""
+    db_info = validate_db_connection()
+    if db_info.get("connected") and getattr(request.app.state, "db_init_error", None):
+        try:
+            init_db()
+            seed_demo_data()
+            request.app.state.db_init_error = None
+        except DatabaseConnectionError as exc:
+            db_info = {"connected": False, "backend": db_info.get("backend", "mysql"), "error": str(exc)}
     status = get_otp_provider_status()
     return JSONResponse(
         {
-            "status": "ok",
-            "service": "Medical Connect with AI — Admin Auth API",
+            "status": "ok" if db_info.get("connected") else "degraded",
+            "service": "Medical Connect with AI — Backend REST API",
+            "database": db_info,
             "providers": status,
         }
     )
@@ -199,6 +228,53 @@ async def admin_login_endpoint(request: Request) -> JSONResponse:
         password=str(body.get("password", "")),
         challenge_id=challenge_id,
         client_id=_client_id(request),
+    )
+    return JSONResponse(payload, status_code=status_code)
+
+
+async def admin_login_direct_endpoint(request: Request) -> JSONResponse:
+    """Authenticate Admin via Name, Email ID, +91 Phone Number, and Password (no OTP) and issue JWT."""
+    ok_json, body = await _json_body(request)
+    if not ok_json:
+        return JSONResponse({"message": "Invalid JSON payload."}, status_code=400)
+    ok, status_code, payload = authenticate_admin_direct(
+        full_name=str(body.get("full_name", "")),
+        phone=str(body.get("phone", "")),
+        email=str(body.get("email", "")),
+        password=str(body.get("password", "")),
+        client_id=_client_id(request),
+    )
+    return JSONResponse(payload, status_code=status_code)
+
+
+async def admin_register_direct_endpoint(request: Request) -> JSONResponse:
+    """Register new Admin via Name, Email ID, +91 Phone Number, and Password (no OTP)."""
+    ok_json, body = await _json_body(request)
+    if not ok_json:
+        return JSONResponse({"message": "Invalid JSON payload."}, status_code=400)
+    ok, status_code, payload = register_admin_direct(
+        full_name=str(body.get("full_name", "")),
+        email=str(body.get("email", "")),
+        phone=str(body.get("phone", "")),
+        password=str(body.get("password", "")),
+        confirm_password=str(body.get("confirm_password", "")),
+        admin_code=str(body.get("admin_code", "")),
+        invitation_code=str(body.get("invitation_code", "")),
+    )
+    return JSONResponse(payload, status_code=status_code)
+
+
+async def forgot_password_direct_endpoint(request: Request) -> JSONResponse:
+    """Reset Admin password directly via verified Name, Email ID, and +91 Phone Number (no OTP)."""
+    ok_json, body = await _json_body(request)
+    if not ok_json:
+        return JSONResponse({"message": "Invalid JSON payload."}, status_code=400)
+    ok, status_code, payload = reset_admin_password_direct(
+        full_name=str(body.get("full_name", "")),
+        phone=str(body.get("phone", "")),
+        email=str(body.get("email", "")),
+        new_password=str(body.get("new_password", "")),
+        confirm_password=str(body.get("confirm_password", "")),
     )
     return JSONResponse(payload, status_code=status_code)
 
@@ -459,10 +535,14 @@ async def admin_activity_logs_endpoint(request: Request) -> JSONResponse:
 
 
 def create_app() -> Starlette:
-    """Build Starlette Admin REST API app with DB init, CORS, HTTPS & JWT protection."""
+    """Build Starlette Backend REST API app with DB validation, CORS, HTTPS & JWT protection."""
     load_dotenv_file()
-    init_db()
-    seed_demo_data()
+    init_err: Optional[str] = None
+    try:
+        init_db()
+        seed_demo_data()
+    except DatabaseConnectionError as exc:
+        init_err = str(exc)
 
     routes = [
         Route("/api/health", health_endpoint, methods=["GET"]),
@@ -472,6 +552,9 @@ def create_app() -> Starlette:
         Route("/api/admin/register/send-phone-otp", reg_send_phone_otp, methods=["POST"]),
         Route("/api/admin/register/verify-phone-otp", reg_verify_phone_otp, methods=["POST"]),
         Route("/api/admin/register", admin_register_endpoint, methods=["POST"]),
+        Route("/api/admin/register/direct", admin_register_direct_endpoint, methods=["POST"]),
+        Route("/api/admin/login/direct", admin_login_direct_endpoint, methods=["POST"]),
+        Route("/api/admin/forgot-password/direct", forgot_password_direct_endpoint, methods=["POST"]),
         Route("/api/admin/login/send-otp", login_send_otp_by_email_endpoint, methods=["POST"]),
         Route("/api/admin/login/complete", login_complete_by_email_endpoint, methods=["POST"]),
         Route("/api/admin/otp/generate", otp_generate_endpoint, methods=["POST"]),
@@ -490,11 +573,14 @@ def create_app() -> Starlette:
         Route("/api/admin/pharmacies", admin_pharmacies_endpoint, methods=["GET"]),
         Route("/api/admin/activity-logs", admin_activity_logs_endpoint, methods=["GET"]),
     ]
+    from backend.marketplace_routes import MARKETPLACE_API_ROUTES
     from backend.pharmacy_routes import PHARMACY_API_ROUTES
 
     routes.extend(PHARMACY_API_ROUTES)
+    routes.extend(MARKETPLACE_API_ROUTES)
 
     asgi_app = Starlette(routes=routes)
+    asgi_app.state.db_init_error = init_err
     asgi_app.add_middleware(SecurityHeadersAndHttpsMiddleware)
     asgi_app.add_middleware(
         CORSMiddleware,

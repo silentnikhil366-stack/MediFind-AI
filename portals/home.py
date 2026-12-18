@@ -75,7 +75,7 @@ with c1:
         f'<p class="mf-portal-desc">Designed like a modern patient care app for medicine discovery, safe guidance, and pickup reservations.</p>'
         f'<ul class="mf-portal-list">'
         f'<li>English &amp; Kannada fuzzy medicine search</li>'
-        f'<li>OpenStreetMap pharmacy locator &amp; distances</li>'
+        f'<li>Live GPS, Google Maps locator &amp; directions</li>'
         f'<li>Medicine package OCR scanner (EasyOCR)</li>'
         f'<li>Rule-based safe AI Health Assistant</li>'
         f'<li>Reserve medicines with pickup tracking</li>'

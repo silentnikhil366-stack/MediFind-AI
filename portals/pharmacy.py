@@ -4,21 +4,18 @@ from datetime import date, timedelta
 
 import streamlit as st
 
-from authentication.auth import login_user, refresh_session_user
+from authentication.api_client import api_request
+from authentication.auth import refresh_session_user
 from authentication.security import check_role_access
-from backend.pharmacy_routes import create_owner_jwt
 from database.db import fetch_one
 from pharmacy.analytics import render_sales_analytics, render_stock_prediction
 from pharmacy.dashboard import render_pharmacy_dashboard
 from pharmacy.inventory import (
     render_add_medicine,
     render_inventory_management,
-    render_low_stock_alerts,
-    render_suppliers_and_purchases,
 )
 from pharmacy.profile import get_owner_pharmacies, render_pharmacy_profile
 from pharmacy.reservations import render_owner_reservations
-from pharmacy.sales import render_record_sales
 from portals.shared import (
     logout_user,
     render_portal_nav_strip,
@@ -42,11 +39,8 @@ OWNER_NAV_ITEMS = [
     ("Dashboard", "📊"),
     ("Medicine Management", "💊"),
     ("Inventory Management", "📦"),
-    ("Suppliers & Purchases", "🚚"),
     ("Reservations", "📥"),
-    ("Record Sales", "🧾"),
     ("AI Stock Prediction", "📈"),
-    ("Low Stock Alerts", "⚠️"),
     ("Sales Analytics", "📉"),
     ("Pharmacy Profile", "🏥"),
     ("Logout", "🚪"),
@@ -92,22 +86,49 @@ if session_user is None:
         st.info("**Demo Owner Login (DEMO DATA):** Mobile `9123456780` | Password `Owner@123`")
 
     with col_auth:
-        tab_login, tab_reg = st.tabs(["Pharmacy Owner Sign In", "Register as Pharmacy Owner"])
-        with tab_login:
-            with st.form("owner_login_form"):
-                mob = st.text_input("Owner Mobile Number", placeholder="e.g., 9123456780")
-                pw = st.text_input("Password", type="password", placeholder="Enter your password")
-                if st.form_submit_button("Sign In to Pharmacy Console", type="primary", width="stretch"):
-                    ok, msg, user = login_user(mob, pw, expected_role="pharmacy_owner")
-                    if ok:
-                        st.session_state["auth_user"] = user
-                        st.session_state["pharmacy_jwt"] = create_owner_jwt(user)
-                        st.session_state["owner_page"] = "Dashboard"
+        if "owner_auth_view" not in st.session_state:
+            st.session_state["owner_auth_view"] = "login"
+        auth_view = st.session_state["owner_auth_view"]
+
+        if auth_view == "login":
+            with st.container(border=True):
+                render_html('<div style="font-weight:800;font-size:1.08rem;color:#0B2545;margin-bottom:0.35rem;">💊 Pharmacy Owner Sign In</div>')
+                with st.form("owner_login_form"):
+                    mob = st.text_input("Owner Mobile Number", placeholder="e.g., 9123456780")
+                    pw = st.text_input("Password", type="password", placeholder="Enter your password")
+                    if st.form_submit_button("Sign In to Pharmacy Console", type="primary", width="stretch"):
+                        code, res = api_request(
+                            "POST",
+                            "/api/pharmacy/login",
+                            payload={"mobile": mob, "password": pw},
+                        )
+                        if code == 200 and res.get("owner"):
+                            st.session_state["auth_user"] = res["owner"]
+                            st.session_state["pharmacy_jwt"] = res.get("token", "")
+                            st.session_state["owner_page"] = "Dashboard"
+                            st.rerun()
+                        else:
+                            st.error(res.get("message", "Invalid mobile number or password."))
+
+                st.divider()
+                nav_l, nav_r = st.columns([1.8, 1.5], vertical_alignment="center")
+                with nav_l:
+                    st.caption("Don't have a pharmacy account?")
+                with nav_r:
+                    if st.button("Register Your Pharmacy →", key="owner_goto_register_btn", type="secondary", width="stretch"):
+                        st.session_state["owner_auth_view"] = "register"
                         st.rerun()
-                    else:
-                        st.error(msg)
-        with tab_reg:
-            render_registration_panel("pharmacy_owner", "Pharmacy Owner")
+        else:
+            with st.container(border=True):
+                render_registration_panel("pharmacy_owner", "Pharmacy Owner")
+                st.divider()
+                nv1, nv2 = st.columns([2.2, 1.5], vertical_alignment="center")
+                with nv1:
+                    st.caption("Already have an account?")
+                with nv2:
+                    if st.button("← Sign In", key="owner_reg_to_login_btn", type="secondary", width="stretch"):
+                        st.session_state["owner_auth_view"] = "login"
+                        st.rerun()
 
 elif not check_role_access(session_user, ("pharmacy_owner",)):
     render_brand_sidebar_header("Access Restricted", session_user)
@@ -124,13 +145,16 @@ else:
     elif current == "Stock Prediction":
         current = "AI Stock Prediction"
         st.session_state["owner_page"] = current
+    elif current in ("Suppliers & Purchases", "Record Sales", "Low Stock Alerts"):
+        current = "Inventory Management"
+        st.session_state["owner_page"] = current
 
     chosen = render_sidebar_pill_menu(OWNER_NAV_ITEMS, current, "owner_sb")
     if chosen != current:
         st.session_state["owner_page"] = chosen
         st.rerun()
 
-    render_sidebar_footer_art("owner_nav", "Low Stock Alerts")
+    render_sidebar_footer_art("owner_nav", "Inventory Management")
     st.sidebar.page_link("portals/home.py", label="MediFind AI Home", icon="🏥", width="stretch")
 
     owned_stores = get_owner_pharmacies(session_user["user_id"])
@@ -157,14 +181,8 @@ else:
         render_inventory_management(session_user)
     elif current == "Medicine Management":
         render_add_medicine(session_user)
-    elif current == "Suppliers & Purchases":
-        render_suppliers_and_purchases(session_user)
-    elif current == "Record Sales":
-        render_record_sales(session_user)
     elif current == "AI Stock Prediction":
         render_stock_prediction(session_user)
-    elif current == "Low Stock Alerts":
-        render_low_stock_alerts(session_user)
     elif current == "Sales Analytics":
         render_sales_analytics(session_user)
     elif current == "Reservations":

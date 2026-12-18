@@ -4,7 +4,7 @@ from typing import Any
 
 import streamlit as st
 
-from authentication.auth import register_user
+from authentication.api_client import api_request
 from authentication.security import generate_demo_otp
 from utils.ui_components import render_callout
 
@@ -20,8 +20,11 @@ def logout_user() -> None:
     """Clear active user session state cleanly."""
     session_keys = {
         "auth_user",
+        "customer_jwt",
         "admin_jwt",
         "pharmacy_jwt",
+        "customer_auth_view",
+        "owner_auth_view",
         "admin_auth_view",
         "adm_otp_challenge",
         "adm_otp_verified",
@@ -175,18 +178,22 @@ def render_registration_panel(role: str, label: str) -> None:
             st.session_state.get(verified_state_key)
             and st.session_state.get(verified_mobile_key) == reg_mobile.strip()
         )
-        ok, msg, _ = register_user(
-            full_name=full_name,
-            mobile=reg_mobile,
-            password=pw,
-            confirm_password=confirm_pw,
-            role=role,
-            otp_verified=is_verified_for_mobile,
+        code, res = api_request(
+            "POST",
+            "/api/auth/register",
+            payload={
+                "full_name": full_name,
+                "mobile": reg_mobile,
+                "password": pw,
+                "confirm_password": confirm_pw,
+                "role": role,
+                "otp_verified": is_verified_for_mobile,
+            },
         )
-        if ok:
+        if code in (200, 201):
             st.session_state.pop(otp_state_key, None)
             st.session_state.pop(verified_state_key, None)
             st.session_state.pop(verified_mobile_key, None)
-            st.success(msg)
+            st.success(res.get("message", "Account created successfully! Please log in."))
         else:
-            st.error(msg)
+            st.error(res.get("message", "Registration failed."))

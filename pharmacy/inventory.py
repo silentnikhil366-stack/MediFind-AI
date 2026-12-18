@@ -10,7 +10,9 @@ from typing import Any, Optional, Tuple
 import pandas as pd
 import streamlit as st
 
+from aiml.stock_prediction import predict_medicine_stockout
 from database.db import fetch_all, fetch_one, transaction
+from database.sample_data import REAL_DEMO_MEDICINES
 from pharmacy.profile import render_pharmacy_selector
 from utils.helpers import (
     dataframe_to_csv_bytes,
@@ -27,9 +29,6 @@ MED_IMAGES_DIR = BASE_DIR / "data" / "medicine_images"
 
 REQUIRED_IMPORT_COLUMNS = {
     "medicine_name",
-    "strength",
-    "dosage_form",
-    "expiry_date",
     "quantity",
     "price",
 }
@@ -554,6 +553,208 @@ def get_pharmacy_purchase_orders(pharmacy_id: int, db_path: Optional[str | Path]
     )
 
 
+def _normalize_import_dataframe(df: pd.DataFrame) -> pd.DataFrame:
+    """Normalize uploaded CSV/Excel headers (including Medicine Management exports) into canonical columns."""
+    alias_map = {
+        "medicine": "medicine_name",
+        "name": "medicine_name",
+        "medicine_name": "medicine_name",
+        "price_per_pack_(₹)": "price",
+        "price_per_pack": "price",
+        "unit_price": "price",
+        "selling_price": "price",
+        "price": "price",
+        "qty": "quantity",
+        "stock": "quantity",
+        "quantity": "quantity",
+        "minimum_stock": "min_stock_level",
+        "minimum_stock_level": "min_stock_level",
+        "min_stock": "min_stock_level",
+        "min_stock_level": "min_stock_level",
+        "form": "dosage_form",
+        "dosage_form": "dosage_form",
+        "strength": "strength",
+    }
+    renamed: dict[Any, str] = {}
+    for col in df.columns:
+        slug = str(col).strip().lower().replace(" ", "_")
+        renamed[col] = alias_map.get(slug, slug)
+    out = df.rename(columns=renamed).copy()
+
+    # Handle combined 'Strength & Form' column if re-importing an exported sheet
+    if "strength_&_form" in out.columns and ("strength" not in out.columns or "dosage_form" not in out.columns):
+        split_vals = out["strength_&_form"].astype(str).str.split("·", n=1, expand=True)
+        if "strength" not in out.columns:
+            out["strength"] = split_vals[0].fillna("Standard").str.strip()
+        if "dosage_form" not in out.columns and split_vals.shape[1] > 1:
+            out["dosage_form"] = split_vals[1].fillna("Tablet").str.strip()
+
+    if "strength" not in out.columns:
+        out["strength"] = "Standard"
+    if "dosage_form" not in out.columns:
+        out["dosage_form"] = "Tablet"
+    return out
+
+
+def _clean_numeric_cell(val: Any, default: Optional[float] = None) -> Optional[float]:
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return default
+    cleaned = str(val).replace("₹", "").replace(",", "").strip()
+    if not cleaned:
+        return default
+    return float(cleaned)
+
+
+def preview_medicine_import_calculations(
+    pharmacy_id: int,
+    df: pd.DataFrame,
+    db_path: Optional[str | Path] = None,
+) -> Tuple[list[dict[str, Any]], list[str], dict[str, Any]]:
+    """Validate and calculate stock value, Low/Out status, and AI demand metrics for an uploaded medicine sheet."""
+    norm_df = _normalize_import_dataframe(df)
+    missing = REQUIRED_IMPORT_COLUMNS - set(norm_df.columns)
+    if missing:
+        return [], [f"Missing required column(s): {', '.join(sorted(missing))}"], {}
+
+    existing_items = get_pharmacy_inventory(pharmacy_id, db_path=db_path)
+    calc_rows: list[dict[str, Any]] = []
+    errors: list[str] = []
+
+    for idx, row in norm_df.iterrows():
+        row_num = int(idx) + 2
+        try:
+            med_name = str(row.get("medicine_name", "") or "").strip()
+            strength = str(row.get("strength", "Standard") or "Standard").strip() or "Standard"
+            dosage_form = str(row.get("dosage_form", "Tablet") or "Tablet").strip() or "Tablet"
+            manufacturer = str(row.get("manufacturer", "") or "").strip()
+            raw_batch = row.get("batch_number")
+            explicit_batch = str(raw_batch).strip() if raw_batch is not None and pd.notna(raw_batch) and str(raw_batch).strip() else ""
+
+            exp_raw = row.get("expiry_date")
+            default_expiry = (date.today() + timedelta(days=730)).strftime("%Y-%m-%d")
+            if exp_raw is None or (isinstance(exp_raw, float) and pd.isna(exp_raw)) or not str(exp_raw).strip():
+                expiry = default_expiry
+            else:
+                expiry = exp_raw.strftime("%Y-%m-%d") if hasattr(exp_raw, "strftime") else str(exp_raw).strip()[:10]
+
+            qty_val = _clean_numeric_cell(row.get("quantity"), -1.0)
+            price_val = _clean_numeric_cell(row.get("price"), -1.0)
+            buy_p = _clean_numeric_cell(row.get("purchase_price"), 0.0) or 0.0
+            min_stock_val = _clean_numeric_cell(row.get("min_stock_level"), 15.0)
+            qty = int(qty_val if qty_val is not None else -1)
+            price = float(price_val if price_val is not None else -1.0)
+            min_stock = int(min_stock_val if min_stock_val is not None else 15)
+
+            kannada_name = str(row.get("kannada_name", "") or "").strip()
+            category = str(row.get("category", "General") or "General").strip()
+            desc = str(row.get("description", "") or "").strip()
+
+            ok_v, msg_v = validate_inventory_fields(med_name, strength, dosage_form, expiry, qty, price, min_stock)
+            if not ok_v:
+                errors.append(f"Row {row_num}: {msg_v}")
+                continue
+
+            matching_existing = next(
+                (
+                    r for r in existing_items
+                    if r["medicine_name"].strip().lower() == med_name.lower()
+                    and r["strength"].strip().lower() == strength.lower()
+                    and r["dosage_form"].strip().lower() == dosage_form.lower()
+                ),
+                None,
+            )
+            target_batch = explicit_batch or (matching_existing["batch_number"] if matching_existing else "BATCH-001")
+            eff_buy_p = round(buy_p if buy_p > 0 else price * 0.76, 2)
+            stock_value = round(qty * price, 2)
+            daily_est = max(1.0, min_stock * 0.15)
+            days_left = 0.0 if qty == 0 else round(qty / daily_est, 1)
+            rec_reorder = max(0, int(round((daily_est * 14 + min_stock) - qty)))
+            calc_status = "Out of Stock" if qty == 0 else "Low Stock" if qty <= min_stock else "In Stock"
+
+            calc_rows.append(
+                {
+                    "row_num": row_num,
+                    "medicine_name": med_name,
+                    "strength": strength,
+                    "dosage_form": dosage_form,
+                    "manufacturer": manufacturer,
+                    "batch_number": target_batch,
+                    "expiry_date": expiry,
+                    "quantity": qty,
+                    "price": price,
+                    "purchase_price": eff_buy_p,
+                    "min_stock_level": min_stock,
+                    "kannada_name": kannada_name,
+                    "category": category,
+                    "description": desc,
+                    "stock_value": stock_value,
+                    "calc_status": calc_status,
+                    "est_days_left": days_left,
+                    "recommended_reorder": rec_reorder,
+                }
+            )
+        except Exception as exc:
+            errors.append(f"Row {row_num}: invalid data ({exc})")
+
+    summary = {
+        "row_count": len(calc_rows),
+        "total_units": sum(int(r["quantity"]) for r in calc_rows),
+        "total_value": round(sum(float(r["stock_value"]) for r in calc_rows), 2),
+        "low_stock_count": sum(1 for r in calc_rows if r["calc_status"] == "Low Stock"),
+        "out_of_stock_count": sum(1 for r in calc_rows if r["calc_status"] == "Out of Stock"),
+    }
+    return calc_rows, errors, summary
+
+
+def calculate_and_import_medicine_list(
+    owner_id: int,
+    owner_name: str,
+    pharmacy_id: int,
+    df: pd.DataFrame,
+    db_path: Optional[str | Path] = None,
+) -> Tuple[int, list[str], list[dict[str, Any]], dict[str, Any]]:
+    """Calculate stock metrics for uploaded medicines and save each row into Medicine Management (is_demo_data = 0)."""
+    calc_rows, errors, summary = preview_medicine_import_calculations(pharmacy_id, df, db_path=db_path)
+    if not calc_rows:
+        return 0, errors, [], summary
+
+    imported_count = 0
+    saved_ids: list[int] = []
+    saved_rows: list[dict[str, Any]] = []
+
+    for r in calc_rows:
+        ok, msg, inv_id = add_or_update_inventory_item(
+            owner_id=owner_id,
+            owner_name=owner_name,
+            pharmacy_id=pharmacy_id,
+            medicine_name=r["medicine_name"],
+            strength=r["strength"],
+            dosage_form=r["dosage_form"],
+            manufacturer=r["manufacturer"],
+            batch_number=r["batch_number"],
+            expiry_date=r["expiry_date"],
+            quantity=r["quantity"],
+            price=r["price"],
+            min_stock_level=r["min_stock_level"],
+            kannada_name=r["kannada_name"],
+            category=r["category"],
+            purchase_price=r["purchase_price"],
+            description=r["description"],
+            db_path=db_path,
+        )
+        if ok:
+            imported_count += 1
+            if inv_id is not None:
+                saved_ids.append(int(inv_id))
+            saved_rows.append(r)
+        else:
+            errors.append(f"Row {r['row_num']}: {msg}")
+
+    summary["imported_count"] = imported_count
+    summary["saved_ids"] = saved_ids
+    return imported_count, errors, saved_rows, summary
+
+
 def import_inventory_dataframe(
     owner_id: int,
     owner_name: str,
@@ -561,61 +762,14 @@ def import_inventory_dataframe(
     df: pd.DataFrame,
     db_path: Optional[str | Path] = None,
 ) -> Tuple[int, list[str]]:
-    """Validate and import rows from a CSV or Excel DataFrame into inventory."""
-    normalized_cols = {c: str(c).strip().lower().replace(" ", "_") for c in df.columns}
-    df = df.rename(columns=normalized_cols)
-
-    missing = REQUIRED_IMPORT_COLUMNS - set(df.columns)
-    if missing:
-        return 0, [f"Missing required column(s): {', '.join(sorted(missing))}"]
-
-    imported_count = 0
-    errors: list[str] = []
-
-    for idx, row in df.iterrows():
-        row_num = int(idx) + 2
-        try:
-            med_name = str(row.get("medicine_name", "") or "").strip()
-            strength = str(row.get("strength", "") or "").strip()
-            dosage_form = str(row.get("dosage_form", "") or "").strip()
-            manufacturer = str(row.get("manufacturer", "") or "").strip()
-            batch = str(row.get("batch_number", "IMP-BATCH") or "IMP-BATCH").strip()
-            exp_raw = row.get("expiry_date", "")
-            expiry = exp_raw.strftime("%Y-%m-%d") if hasattr(exp_raw, "strftime") else str(exp_raw or "").strip()[:10]
-            qty = int(float(row.get("quantity", -1)))
-            price = float(row.get("price", -1))
-            buy_p = float(row.get("purchase_price", 0) if pd.notna(row.get("purchase_price")) else 0.0)
-            min_stock = int(float(row.get("min_stock_level", 10) if pd.notna(row.get("min_stock_level")) else 10))
-            kannada_name = str(row.get("kannada_name", "") or "").strip()
-            category = str(row.get("category", "General") or "General").strip()
-            desc = str(row.get("description", "") or "").strip()
-
-            ok, msg, _ = add_or_update_inventory_item(
-                owner_id=owner_id,
-                owner_name=owner_name,
-                pharmacy_id=pharmacy_id,
-                medicine_name=med_name,
-                strength=strength,
-                dosage_form=dosage_form,
-                manufacturer=manufacturer,
-                batch_number=batch,
-                expiry_date=expiry,
-                quantity=qty,
-                price=price,
-                min_stock_level=min_stock,
-                kannada_name=kannada_name,
-                category=category,
-                purchase_price=buy_p,
-                description=desc,
-                db_path=db_path,
-            )
-            if ok:
-                imported_count += 1
-            else:
-                errors.append(f"Row {row_num}: {msg}")
-        except Exception as exc:
-            errors.append(f"Row {row_num}: invalid data ({exc})")
-
+    """Validate, calculate, and import rows from a CSV or Excel DataFrame into inventory & Medicine Management."""
+    imported_count, errors, _, _ = calculate_and_import_medicine_list(
+        owner_id=owner_id,
+        owner_name=owner_name,
+        pharmacy_id=pharmacy_id,
+        df=df,
+        db_path=db_path,
+    )
     return imported_count, errors
 
 
@@ -643,6 +797,30 @@ def get_pharmacy_inventory(pharmacy_id: int, db_path: Optional[str | Path] = Non
     )
 
 
+def get_saved_pharmacy_medicines(pharmacy_id: int, db_path: Optional[str | Path] = None) -> list[dict[str, Any]]:
+    """Fetch pharmacy-saved/updated medicines (is_demo_data = 0) newest first for Medicine Management."""
+    return fetch_all(
+        """
+        SELECT
+            i.*,
+            m.name AS medicine_name,
+            m.kannada_name,
+            m.strength,
+            m.dosage_form,
+            m.manufacturer,
+            m.category,
+            m.description,
+            m.image_path
+        FROM Inventory i
+        INNER JOIN Medicines m ON m.medicine_id = i.medicine_id
+        WHERE i.pharmacy_id = ? AND COALESCE(i.is_demo_data, 0) = 0
+        ORDER BY i.updated_at DESC, i.inventory_id DESC
+        """,
+        (pharmacy_id,),
+        db_path=db_path,
+    )
+
+
 def _is_near_expiry(expiry_str: str, days: int = 30) -> bool:
     try:
         exp_dt = date.fromisoformat((expiry_str or "").strip()[:10])
@@ -652,11 +830,96 @@ def _is_near_expiry(expiry_str: str, days: int = 30) -> bool:
         return False
 
 
+def _sort_saved_first(saved_items: list[dict[str, Any]], recent_ids: list[int]) -> list[dict[str, Any]]:
+    """Keep recently saved/edited rows from the active session ordered LIFO when timestamps share the same second."""
+    if not recent_ids:
+        return list(saved_items)
+    pos_map = {int(iid): idx for idx, iid in enumerate(recent_ids)}
+    return sorted(
+        saved_items,
+        key=lambda r: (
+            str(r.get("updated_at") or ""),
+            1 if int(r["inventory_id"]) in pos_map else 0,
+            -pos_map.get(int(r["inventory_id"]), 10**6),
+            int(r["inventory_id"]),
+        ),
+        reverse=True,
+    )
+
+
+def _build_medicine_table_df(items: list[dict[str, Any]]) -> pd.DataFrame:
+    """Build standardized display DataFrame for Medicine Management tables."""
+    rows = []
+    for idx, r in enumerate(items, start=1):
+        qty = int(r["quantity"])
+        min_stk = int(r["min_stock_level"])
+        status = "Out of Stock" if qty == 0 else "Low Stock" if qty <= min_stk else "In Stock"
+        rows.append(
+            {
+                "#": idx,
+                "Medicine Name": r["medicine_name"],
+                "Strength & Form": f"{r['strength']} · {r['dosage_form']}",
+                "Price per Pack (₹)": format_inr(r["price"]),
+                "Quantity": qty,
+                "Minimum Stock": min_stk,
+                "Status": status,
+                "Last Saved": format_timestamp_short(r["updated_at"]),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def _render_saved_medicines_copy(
+    pharmacy_id: int,
+    pharmacy_name: str,
+    saved_items: list[dict[str, Any]],
+    all_items: list[dict[str, Any]],
+    section_key: str,
+) -> None:
+    """Render identical live-synced Saved Medicines table copy in both Add and Edit sections."""
+    st.divider()
+    st.subheader(f"📋 Saved Medicines Table ({len(saved_items)})")
+    st.caption(
+        f"Every medicine saved for **{pharmacy_name}** is stored below and synced between Add New Medicine and Edit."
+    )
+    if saved_items:
+        st.dataframe(
+            _build_medicine_table_df(saved_items),
+            width="stretch",
+            hide_index=True,
+            key=f"med_mgr_saved_df_{section_key}_{pharmacy_id}",
+        )
+    else:
+        st.info(
+            "No saved medicines yet. Select a medicine above and click **💾 Save Medicine to Database** — "
+            "each saved medicine will appear here and stay stored in the Edit section too."
+        )
+
+    if all_items:
+        with st.expander(f"📚 Full Store Inventory Catalog ({len(all_items)} medicines including Demo Stock)"):
+            st.dataframe(
+                _build_medicine_table_df(all_items),
+                width="stretch",
+                hide_index=True,
+                key=f"med_mgr_all_df_{section_key}_{pharmacy_id}",
+            )
+
+
+def _record_recent_session_id(inv_id: Optional[int], remove: bool = False) -> None:
+    """Track recently saved or edited inventory IDs in session state for deterministic display order."""
+    if inv_id is None:
+        return
+    recent = [int(x) for x in st.session_state.get("med_mgr_recent_ids", []) if int(x) != int(inv_id)]
+    if not remove:
+        recent.insert(0, int(inv_id))
+    st.session_state["med_mgr_recent_ids"] = recent
+
+
 def render_add_medicine(user: dict[str, Any]) -> None:
-    """Render full Medicine Management workspace (Add Medicine + Edit/Price/Qty/Image + Delete)."""
+    """Render Medicine Management workspace with Medicine Name, Price per Pack, Quantity, Minimum Stock Level & Delete."""
     render_section_header(
         "💊 Medicine Management",
-        "Add new medicines with images, purchase/selling prices & descriptions, or edit existing stock, prices, and batches.",
+        "Add or edit medicines with Medicine Name, Price per Pack (₹), Quantity, and Minimum Stock Level.",
     )
     pharmacy = render_pharmacy_selector(user["user_id"])
     if pharmacy is None:
@@ -664,256 +927,637 @@ def render_add_medicine(user: dict[str, Any]) -> None:
         return
 
     st.caption(f"Store: **{pharmacy['name']}** · Approval: **{pharmacy['status']}**")
-    tab_add, tab_manage = st.tabs(["➕ Add New Medicine", "✏️ Edit Prices, Quantities, Details & Delete"])
+    all_items = get_pharmacy_inventory(pharmacy["pharmacy_id"])
+    recent_ids = st.session_state.get("med_mgr_recent_ids", [])
+    saved_items = _sort_saved_first(get_saved_pharmacy_medicines(pharmacy["pharmacy_id"]), recent_ids)
+
+    tab_add, tab_manage = st.tabs(["➕ Add New Medicine", "✏️ Edit Price, Quantity, Minimum Stock & Delete"])
+
+    preset_map = {f"{m[0]} ({m[3]} · {m[4]}) — {format_inr(m[8])}/pack": m for m in REAL_DEMO_MEDICINES}
+    preset_options = ["Custom Medicine (Enter Manually)"] + list(preset_map.keys())
 
     with tab_add:
-        with st.form("add_medicine_form"):
-            c1, c2, c3 = st.columns(3)
-            with c1:
-                med_name = st.text_input("Medicine Name *", placeholder="e.g., Paracetamol")
-                strength = st.text_input("Strength *", placeholder="e.g., 500 mg or 650 mg")
-                dosage_form = st.selectbox("Dosage Form *", options=["Tablet", "Capsule", "Syrup", "Powder", "Inhaler", "Drops", "Injection", "Ointment"])
-                category = st.text_input("Category *", value="General")
-            with c2:
-                manufacturer = st.text_input("Manufacturer", placeholder="e.g., Micro Labs")
-                batch_number = st.text_input("Batch Number *", value="BATCH-001")
-                expiry_date = st.text_input("Expiry Date (YYYY-MM-DD) *", value="2027-12-31")
-                kannada_name = st.text_input("Kannada Name (Optional)", placeholder="e.g., ಪ್ಯಾರಸಿಟಮಾಲ್")
-            with c3:
-                purchase_price = st.number_input("Purchase Price (₹)", min_value=0.0, value=18.0, step=0.5)
-                price = st.number_input("Selling Price (₹) *", min_value=0.0, value=25.0, step=0.5)
-                quantity = st.number_input("Quantity *", min_value=0, value=50, step=1)
-                min_stock = st.number_input("Minimum Stock Level *", min_value=0, value=15, step=1)
+        flash_add = st.session_state.pop("med_mgr_add_flash", None)
+        if flash_add:
+            kind, fmsg = flash_add
+            if kind == "error":
+                st.error(fmsg)
+            elif kind == "warning":
+                st.warning(fmsg)
+            else:
+                st.success(fmsg)
 
-            description = st.text_area("Description / Formulation Notes", placeholder="Enter therapeutic use, pack size, or storage guidance...")
-            d_img, d_rx = st.columns([2, 1], vertical_alignment="center")
-            with d_img:
-                med_img = st.file_uploader("Upload Medicine Image (Optional)", type=["png", "jpg", "jpeg", "webp"], key="add_med_img")
-            with d_rx:
-                rx_req = st.checkbox("Requires Prescription (Rx)")
+        chosen_preset_label = st.selectbox(
+            "Quick-Select Real Medicine (28 Presets) or Choose Custom",
+            options=preset_options,
+            key=f"add_med_preset_sel_{pharmacy['pharmacy_id']}",
+        )
+        preset_slug = preset_options.index(chosen_preset_label)
+        save_seq = int(st.session_state.get("med_mgr_save_seq", 0)) if preset_slug == 0 else 0
+        preset = preset_map.get(chosen_preset_label)
+        def_name = preset[0] if preset else ""
+        def_strength = preset[3] if preset else "Standard"
+        def_form = preset[4] if preset else "Tablet"
+        def_mfg = preset[5] if preset else ""
+        def_cat = preset[6] if preset else "General"
+        def_rx = bool(preset[7]) if preset else False
+        def_price = float(preset[8]) if preset else 25.0
+        def_qty = int(preset[9]) if preset else 50
+        def_min = int(preset[10]) if preset else 15
+        def_kn = preset[1] if preset else ""
+
+        with st.form(f"add_medicine_form_{pharmacy['pharmacy_id']}"):
+            c1, c2, c3, c4 = st.columns([1.6, 1.0, 1.0, 1.1])
+            with c1:
+                med_name = st.text_input(
+                    "1. Medicine Name *",
+                    value=def_name,
+                    placeholder="e.g., Dolo 650 or Paracetamol",
+                    key=f"add_med_name_{pharmacy['pharmacy_id']}_{preset_slug}_{save_seq}",
+                )
+            with c2:
+                price_per_pack = st.number_input(
+                    "2. Price per Pack (₹) *",
+                    min_value=0.0,
+                    value=def_price,
+                    step=1.0,
+                    key=f"add_med_price_{pharmacy['pharmacy_id']}_{preset_slug}_{save_seq}",
+                )
+            with c3:
+                quantity = st.number_input(
+                    "3. Quantity *",
+                    min_value=0,
+                    value=def_qty,
+                    step=1,
+                    key=f"add_med_qty_{pharmacy['pharmacy_id']}_{preset_slug}_{save_seq}",
+                )
+            with c4:
+                min_stock = st.number_input(
+                    "4. Minimum Stock Level *",
+                    min_value=0,
+                    value=def_min,
+                    step=1,
+                    key=f"add_med_min_{pharmacy['pharmacy_id']}_{preset_slug}_{save_seq}",
+                )
 
             if st.form_submit_button("💾 Save Medicine to Database", type="primary", width="stretch"):
-                ok, msg, _ = add_or_update_inventory_item(
+                clean_med_name = (med_name or "").strip()
+                matching_existing = next(
+                    (
+                        r for r in all_items
+                        if r["medicine_name"].strip().lower() == clean_med_name.lower()
+                        and r["strength"].strip().lower() == def_strength.strip().lower()
+                        and r["dosage_form"].strip().lower() == def_form.strip().lower()
+                    ),
+                    None,
+                )
+                target_batch = matching_existing["batch_number"] if matching_existing else "BATCH-001"
+                default_expiry = (
+                    matching_existing["expiry_date"]
+                    if matching_existing and matching_existing.get("expiry_date")
+                    else (date.today() + timedelta(days=730)).strftime("%Y-%m-%d")
+                )
+                ok, msg, saved_inv_id = add_or_update_inventory_item(
                     owner_id=user["user_id"],
                     owner_name=user["full_name"],
                     pharmacy_id=pharmacy["pharmacy_id"],
-                    medicine_name=med_name,
-                    strength=strength,
-                    dosage_form=dosage_form,
-                    manufacturer=manufacturer,
-                    batch_number=batch_number,
-                    expiry_date=expiry_date,
+                    medicine_name=clean_med_name,
+                    strength=def_strength,
+                    dosage_form=def_form,
+                    manufacturer=def_mfg,
+                    batch_number=target_batch,
+                    expiry_date=default_expiry,
                     quantity=int(quantity),
-                    price=float(price),
+                    price=float(price_per_pack),
                     min_stock_level=int(min_stock),
-                    kannada_name=kannada_name,
-                    category=category,
-                    requires_prescription=rx_req,
-                    purchase_price=float(purchase_price),
-                    description=description,
-                    image_bytes=med_img.getvalue() if med_img else None,
-                    image_filename=med_img.name if med_img else "",
+                    kannada_name=def_kn,
+                    category=def_cat,
+                    requires_prescription=def_rx,
+                    purchase_price=round(float(price_per_pack) * 0.76, 2),
                 )
                 if ok:
-                    st.success(msg)
+                    _record_recent_session_id(saved_inv_id)
+                    edit_ver_cur = int(st.session_state.get("med_mgr_edit_ver", 0)) + 1
+                    st.session_state["med_mgr_edit_ver"] = edit_ver_cur
+                    if saved_inv_id is not None:
+                        st.session_state["med_mgr_last_inv_id"] = int(saved_inv_id)
+                        st.session_state[f"med_mgr_edit_sel_{pharmacy['pharmacy_id']}_{edit_ver_cur}"] = int(saved_inv_id)
+                    flash_kind = "error" if int(quantity) == 0 else "warning" if int(quantity) <= int(min_stock) else "success"
+                    stock_note = (
+                        " — ⚠️ OUT OF STOCK detected (flagged at top of Inventory Management)!"
+                        if int(quantity) == 0
+                        else " — ⚠️ LOW STOCK detected (flagged at top of Inventory Management)!"
+                        if int(quantity) <= int(min_stock)
+                        else "."
+                    )
+                    st.session_state["med_mgr_add_flash"] = (
+                        flash_kind,
+                        f"Saved {clean_med_name} ({def_strength} · {def_form}) — "
+                        f"Price/Pack: {format_inr(float(price_per_pack))}, Qty: {int(quantity)}, Min Stock: {int(min_stock)}{stock_note}",
+                    )
+                    if preset_slug == 0:
+                        st.session_state["med_mgr_save_seq"] = save_seq + 1
                     st.rerun()
                 else:
                     st.error(msg)
+
+        _render_saved_medicines_copy(
+            pharmacy["pharmacy_id"],
+            pharmacy["name"],
+            saved_items,
+            all_items,
+            section_key="add",
+        )
 
     with tab_manage:
-        items = get_pharmacy_inventory(pharmacy["pharmacy_id"])
-        if not items:
+        flash_edit = st.session_state.pop("med_mgr_edit_flash", None)
+        if flash_edit:
+            kind, fmsg = flash_edit
+            if kind == "error":
+                st.error(fmsg)
+            elif kind == "warning":
+                st.warning(fmsg)
+            else:
+                st.success(fmsg)
+
+        saved_id_set = {int(r["inventory_id"]) for r in saved_items}
+        ordered_items = saved_items + [r for r in all_items if int(r["inventory_id"]) not in saved_id_set]
+
+        if not ordered_items:
             st.info("No medicines added yet. Use the 'Add New Medicine' tab.")
-            return
+        else:
+            item_map = {int(r["inventory_id"]): r for r in ordered_items}
+            edit_ver = int(st.session_state.get("med_mgr_edit_ver", 0))
+            edit_sel_key = f"med_mgr_edit_sel_{pharmacy['pharmacy_id']}_{edit_ver}"
+            last_edit_id = st.session_state.get("med_mgr_last_inv_id")
+            if edit_sel_key not in st.session_state or int(st.session_state[edit_sel_key]) not in item_map:
+                st.session_state[edit_sel_key] = int(last_edit_id) if last_edit_id in item_map else int(ordered_items[0]["inventory_id"])
 
-        item_map = {r["inventory_id"]: r for r in items}
-        sel_id = st.selectbox(
-            "Select Medicine Batch to Edit or Delete",
-            options=list(item_map.keys()),
-            format_func=lambda iid: (
-                f"{item_map[iid]['medicine_name']} ({item_map[iid]['strength']} · {item_map[iid]['dosage_form']}) "
-                f"[Batch {item_map[iid]['batch_number']} · Qty {item_map[iid]['quantity']} · {format_inr(item_map[iid]['price'])}]"
-            ),
-            key="med_mgr_edit_sel",
-        )
-        sel = item_map[sel_id]
+            sel_id = st.selectbox(
+                "Select Medicine to Edit or Delete",
+                options=list(item_map.keys()),
+                format_func=lambda iid: (
+                    f"{'★ Saved · ' if int(iid) in saved_id_set else ''}"
+                    f"{item_map[iid]['medicine_name']} ({item_map[iid]['strength']}) "
+                    f"[Price/Pack: {format_inr(item_map[iid]['price'])} · Qty: {item_map[iid]['quantity']} · Min Stock: {item_map[iid]['min_stock_level']}]"
+                ),
+                key=edit_sel_key,
+            )
+            sel = item_map[int(sel_id)]
 
-        if sel.get("image_path") and (BASE_DIR / sel["image_path"]).is_file():
-            st.image(str(BASE_DIR / sel["image_path"]), caption=f"{sel['medicine_name']} Package Photo", width=180)
+            with st.form(f"med_mgr_edit_form_{pharmacy['pharmacy_id']}"):
+                m1, m2, m3, m4 = st.columns([1.6, 1.0, 1.0, 1.1])
+                with m1:
+                    st.text_input(
+                        "1. Medicine Name",
+                        value=sel["medicine_name"],
+                        disabled=True,
+                        key=f"med_mgr_name_{sel['inventory_id']}",
+                    )
+                with m2:
+                    ed_price = st.number_input(
+                        "2. Price per Pack (₹)",
+                        min_value=0.0,
+                        value=float(sel["price"]),
+                        step=1.0,
+                        key=f"med_mgr_price_{sel['inventory_id']}",
+                    )
+                with m3:
+                    ed_qty = st.number_input(
+                        "3. Quantity",
+                        min_value=0,
+                        value=int(sel["quantity"]),
+                        step=1,
+                        key=f"med_mgr_qty_{sel['inventory_id']}",
+                    )
+                with m4:
+                    ed_min = st.number_input(
+                        "4. Minimum Stock Level",
+                        min_value=0,
+                        value=int(sel["min_stock_level"]),
+                        step=1,
+                        key=f"med_mgr_min_{sel['inventory_id']}",
+                    )
 
-        with st.form("med_mgr_edit_form"):
-            m1, m2, m3 = st.columns(3)
-            with m1:
-                ed_cat = st.text_input("Category", value=sel.get("category") or "General")
-                ed_mfg = st.text_input("Manufacturer", value=sel.get("manufacturer") or "")
-                ed_batch = st.text_input("Batch Number", value=sel["batch_number"])
-            with m2:
-                ed_buy = st.number_input("Purchase Price (₹)", min_value=0.0, value=float(sel.get("purchase_price") or 0.0), step=0.5)
-                ed_sell = st.number_input("Selling Price (₹)", min_value=0.0, value=float(sel["price"]), step=0.5)
-                ed_exp = st.text_input("Expiry Date (YYYY-MM-DD)", value=sel["expiry_date"])
-            with m3:
-                ed_qty = st.number_input("Quantity", min_value=0, value=int(sel["quantity"]), step=1)
-                ed_min = st.number_input("Minimum Stock", min_value=0, value=int(sel["min_stock_level"]), step=1)
-                ed_img = st.file_uploader("Replace Medicine Image (Optional)", type=["png", "jpg", "jpeg", "webp"], key="ed_med_img")
+                if st.form_submit_button("💾 Save Changes to Database", type="primary", width="stretch"):
+                    ok, msg = update_inventory_row(
+                        owner_id=user["user_id"],
+                        owner_name=user["full_name"],
+                        inventory_id=sel["inventory_id"],
+                        quantity=int(ed_qty),
+                        price=float(ed_price),
+                        min_stock_level=int(ed_min),
+                        expiry_date=sel["expiry_date"],
+                    )
+                    if ok:
+                        _record_recent_session_id(sel["inventory_id"])
+                        new_ver = edit_ver + 1
+                        st.session_state["med_mgr_edit_ver"] = new_ver
+                        st.session_state["med_mgr_last_inv_id"] = int(sel["inventory_id"])
+                        st.session_state[f"med_mgr_edit_sel_{pharmacy['pharmacy_id']}_{new_ver}"] = int(sel["inventory_id"])
+                        if int(ed_qty) == 0:
+                            st.session_state["med_mgr_edit_flash"] = (
+                                "error",
+                                f"{msg} — 🚨 OUT OF STOCK detected (flagged at top of Inventory Management)!",
+                            )
+                        elif int(ed_qty) <= int(ed_min):
+                            st.session_state["med_mgr_edit_flash"] = (
+                                "warning",
+                                f"{msg} — ⚠️ LOW STOCK detected (flagged at top of Inventory Management)!",
+                            )
+                        else:
+                            st.session_state["med_mgr_edit_flash"] = ("success", msg)
+                        st.rerun()
+                    else:
+                        st.error(msg)
 
-            ed_desc = st.text_area("Description", value=sel.get("description") or "")
-            if st.form_submit_button("💾 Save Changes to Database", type="primary", width="stretch"):
-                ok, msg = update_inventory_row(
-                    owner_id=user["user_id"],
-                    owner_name=user["full_name"],
-                    inventory_id=sel["inventory_id"],
-                    quantity=int(ed_qty),
-                    price=float(ed_sell),
-                    min_stock_level=int(ed_min),
-                    expiry_date=ed_exp,
-                    purchase_price=float(ed_buy),
-                    category=ed_cat,
-                    manufacturer=ed_mfg,
-                    description=ed_desc,
-                    batch_number=ed_batch,
-                    image_bytes=ed_img.getvalue() if ed_img else None,
-                    image_filename=ed_img.name if ed_img else "",
-                )
-                if ok:
-                    st.success(msg)
+            confirm_del = st.checkbox(
+                "Confirm permanent deletion of this medicine record",
+                key=f"med_mgr_del_chk_{sel['inventory_id']}",
+            )
+            if st.button(
+                "🗑️ Delete Medicine",
+                type="secondary",
+                disabled=not confirm_del,
+                key=f"med_mgr_del_btn_{pharmacy['pharmacy_id']}",
+            ):
+                ok_d, msg_d = delete_inventory_row(user["user_id"], user["full_name"], sel["inventory_id"])
+                if ok_d:
+                    _record_recent_session_id(sel["inventory_id"], remove=True)
+                    st.session_state.pop(edit_sel_key, None)
+                    st.session_state["med_mgr_edit_flash"] = ("success", msg_d)
                     st.rerun()
                 else:
-                    st.error(msg)
+                    st.error(msg_d)
 
-        confirm_del = st.checkbox("Confirm permanent deletion of this medicine batch", key=f"med_mgr_del_chk_{sel['inventory_id']}")
-        if st.button("🗑️ Delete Medicine Batch", type="secondary", disabled=not confirm_del, key="med_mgr_del_btn"):
-            ok_d, msg_d = delete_inventory_row(user["user_id"], user["full_name"], sel["inventory_id"])
-            if ok_d:
-                st.success(msg_d)
-                st.rerun()
-            else:
-                st.error(msg_d)
+        _render_saved_medicines_copy(
+            pharmacy["pharmacy_id"],
+            pharmacy["name"],
+            saved_items,
+            all_items,
+            section_key="edit",
+        )
+
+
+def adjust_inventory_quantity(
+    owner_id: int,
+    owner_name: str,
+    inventory_id: int,
+    delta: int,
+    note: str = "",
+    db_path: Optional[str | Path] = None,
+) -> Tuple[bool, str, Optional[int]]:
+    """Increase or decrease an inventory item's stock safely (>= 0) with Stock_History and Activity_Logs audit."""
+    row = fetch_one(
+        """
+        SELECT i.*, p.owner_id, p.name AS pharmacy_name,
+               m.name AS medicine_name, m.strength, m.dosage_form
+        FROM Inventory i
+        INNER JOIN Pharmacies p ON p.pharmacy_id = i.pharmacy_id
+        INNER JOIN Medicines m ON m.medicine_id = i.medicine_id
+        WHERE i.inventory_id = ?
+        """,
+        (inventory_id,),
+        db_path=db_path,
+    )
+    if row is None or row["owner_id"] != owner_id:
+        return False, "Unauthorized or inventory record not found.", None
+
+    old_qty = int(row["quantity"])
+    new_qty = max(0, old_qty + int(delta))
+    min_stk = int(row["min_stock_level"])
+    change_type = "Stock Increase" if new_qty >= old_qty else "Stock Decrease"
+    ref_note = note.strip() or f"Quick {change_type} ({new_qty - old_qty:+d})"
+
+    with transaction(db_path) as conn:
+        conn.execute(
+            """
+            UPDATE Inventory
+            SET quantity = ?, is_demo_data = 0, updated_at = datetime('now', 'localtime')
+            WHERE inventory_id = ?
+            """,
+            (new_qty, inventory_id),
+        )
+        _record_stock_history_conn(
+            conn,
+            int(row["pharmacy_id"]),
+            int(inventory_id),
+            int(row["medicine_id"]),
+            change_type,
+            old_qty,
+            new_qty,
+            ref_note,
+            owner_id,
+            owner_name,
+        )
+
+    status_tag = "Out of Stock" if new_qty == 0 else "Low Stock" if new_qty <= min_stk else "In Stock"
+    msg = (
+        f"{row['medicine_name']} ({row['strength']}): stock adjusted from {old_qty} to {new_qty} "
+        f"(Min Stock: {min_stk} · Status: {status_tag})."
+    )
+    log_activity(
+        actor_id=owner_id,
+        actor_role="pharmacy_owner",
+        actor_name=owner_name,
+        pharmacy_id=int(row["pharmacy_id"]),
+        activity_type="Inventory Updates",
+        description=msg,
+        db_path=db_path,
+    )
+    return True, msg, new_qty
+
+
+def analyze_inventory_with_ml(
+    pharmacy_id: int,
+    items: list[dict[str, Any]],
+    db_path: Optional[str | Path] = None,
+) -> list[dict[str, Any]]:
+    """Run AI/ML stock-out prediction over the given inventory list and classify Low Stock & Out-of-Stock priorities."""
+    if not items:
+        return []
+
+    sales_all = fetch_all(
+        """
+        SELECT medicine_id, sale_date, quantity_sold
+        FROM Sales
+        WHERE pharmacy_id = ?
+        ORDER BY sale_date ASC
+        """,
+        (pharmacy_id,),
+        db_path=db_path,
+    )
+    sales_by_med: dict[int, list[dict[str, Any]]] = {}
+    for s in sales_all:
+        sales_by_med.setdefault(int(s["medicine_id"]), []).append(s)
+
+    enriched: list[dict[str, Any]] = []
+    for item in items:
+        pred = predict_medicine_stockout(item, sales_by_med.get(int(item["medicine_id"]), []), horizon_days=14)
+        qty = int(item["quantity"])
+        min_stk = int(item["min_stock_level"])
+        is_out = qty == 0
+        is_threshold_low = 0 < qty <= min_stk
+        is_ai_low = qty > min_stk and (pred["days_until_stockout"] <= 7 or pred["risk_level"] in ("Critical", "High"))
+
+        if is_out:
+            stock_status = "Out of Stock"
+        elif is_threshold_low:
+            stock_status = "Low Stock"
+        elif is_ai_low:
+            stock_status = "Low Stock (AI Alert)"
+        else:
+            stock_status = "In Stock"
+
+        needs_alert = is_out or is_threshold_low or is_ai_low
+        enriched.append(
+            {
+                **item,
+                "qty": qty,
+                "min_stock": min_stk,
+                "stock_status": stock_status,
+                "is_out_of_stock": is_out,
+                "is_low_stock": is_threshold_low or is_ai_low,
+                "needs_alert": needs_alert,
+                "priority_tier": 0 if needs_alert else 1,
+                "ai_risk_level": pred["risk_level"],
+                "ai_days_left": pred["days_until_stockout"],
+                "ai_avg_daily_sales": pred["avg_daily_sales"],
+                "ai_predicted_7d": pred["predicted_7d_demand"],
+                "ai_reorder_qty": pred["recommended_purchase_qty"],
+                "ai_method": "Scikit-learn Ridge" if not pred["is_demo_estimate"] else "DEMO ESTIMATE (AI Baseline)",
+                "ai_explanation": pred["explanation"],
+            }
+        )
+    return enriched
+
+
+def sort_enriched_inventory(rows: list[dict[str, Any]], sort_mode: str) -> list[dict[str, Any]]:
+    """Sort inventory in Increasing or Decreasing order while keeping Low Stock & Out-of-Stock items at the top."""
+    risk_rank = {"Critical": 0, "High": 1, "Moderate": 2, "Low": 3}
+    if sort_mode.startswith("Decreasing"):
+        return sorted(
+            rows,
+            key=lambda r: (r["priority_tier"], -int(r["qty"]), r["medicine_name"].lower(), r["strength"].lower()),
+        )
+    if sort_mode.startswith("AI / ML"):
+        return sorted(
+            rows,
+            key=lambda r: (
+                r["priority_tier"],
+                risk_rank.get(r["ai_risk_level"], 9),
+                float(r["ai_days_left"]),
+                int(r["qty"]),
+            ),
+        )
+    if sort_mode.startswith("Medicine Name"):
+        return sorted(
+            rows,
+            key=lambda r: (r["priority_tier"], r["medicine_name"].lower(), r["strength"].lower()),
+        )
+    # Default: Increasing stock (Low -> High), with Low Stock & Out of Stock pinned on top
+    return sorted(
+        rows,
+        key=lambda r: (r["priority_tier"], int(r["qty"]), r["medicine_name"].lower(), r["strength"].lower()),
+    )
+
+
+def _style_stock_control_df(df: pd.DataFrame):
+    """Apply crisp high-contrast row styling based on Out of Stock and Low Stock status."""
+    def _highlight_row(row: pd.Series) -> list[str]:
+        status = str(row.get("Stock Status", ""))
+        if status == "Out of Stock":
+            style = "background-color: #FEE2E2; color: #991B1B; font-weight: 700;"
+        elif status in ("Low Stock", "Low Stock (AI Alert)"):
+            style = "background-color: #FEF3C7; color: #92400E; font-weight: 700;"
+        else:
+            style = "background-color: #F0FDF4; color: #065F46;"
+        return [style] * len(row)
+
+    return df.style.apply(_highlight_row, axis=1).format({"Est. Days Left": "{:.1f}"})
 
 
 def render_inventory_management(user: dict[str, Any]) -> None:
-    """Render full Inventory Management with Search/Filter/Sort, Stock History, PO Restock, CSV/Excel Import & Reports."""
+    """Render Inventory Management & Stock Control with AI/ML Low Stock & Out-of-Stock Alerts (no Expiry Date)."""
     render_section_header(
         "📦 Inventory Management & Stock Control",
-        "Search, filter, and track stock levels, expired/near-expiry batches, stock movement history, and purchase restocks.",
+        "AI/ML monitoring of medicines stored in Medicine Management — Low Stock & Out-of-Stock stay pinned on top with live alerts.",
     )
     pharmacy = render_pharmacy_selector(user["user_id"])
     if pharmacy is None:
         st.warning("Register a pharmacy under 'Pharmacy Profile' first before managing inventory.")
         return
 
-    items = get_pharmacy_inventory(pharmacy["pharmacy_id"])
-    out_of_stock = [r for r in items if int(r["quantity"]) == 0]
-    low_stock = [r for r in items if 0 < int(r["quantity"]) <= int(r["min_stock_level"])]
-    expired_items = [r for r in items if is_expired(r["expiry_date"])]
-    near_exp_items = [r for r in items if _is_near_expiry(r["expiry_date"], days=30)]
+    all_items = get_pharmacy_inventory(pharmacy["pharmacy_id"])
+    saved_items = get_saved_pharmacy_medicines(pharmacy["pharmacy_id"])
+
+    src_saved_label = f"Medicine Management List ({len(saved_items)})"
+    src_all_label = f"All Store Stock incl. Demo Catalog ({len(all_items)})"
+    default_src_idx = 0 if saved_items else 1
+    chosen_source = st.radio(
+        "Medicine List Source",
+        options=[src_saved_label, src_all_label],
+        index=default_src_idx,
+        horizontal=True,
+        key=f"inv_src_mode_{pharmacy['pharmacy_id']}_{1 if saved_items else 0}",
+    )
+    source_items = saved_items if chosen_source == src_saved_label else all_items
+
+    if not saved_items and chosen_source == src_all_label:
+        st.caption(
+            "Connected directly to Medicine Management — when you change any medicine quantity in Medicine Management, "
+            "AI/ML detects Low Stock or Out-of-Stock items and moves them to the top with owner alerts."
+        )
+    else:
+        st.caption(
+            "Connected to Medicine Management — changing a medicine quantity in Medicine Management automatically updates "
+            "AI/ML detection, owner alerts, and top-of-table priority here."
+        )
+
+    enriched = analyze_inventory_with_ml(pharmacy["pharmacy_id"], source_items)
+    out_of_stock = [r for r in enriched if r["is_out_of_stock"]]
+    low_stock = [r for r in enriched if r["is_low_stock"]]
+    healthy_stock = [r for r in enriched if not r["needs_alert"]]
 
     render_kpi_cards(
         [
-            {"label": "Total Batches", "value": len(items), "tone": "blue"},
-            {"label": "Low Stock", "value": len(low_stock), "tone": "amber"},
-            {"label": "Out of Stock", "value": len(out_of_stock), "tone": "red"},
-            {"label": "Expired / Near-Expiry", "value": f"{len(expired_items)} / {len(near_exp_items)}", "tone": "amber"},
+            {"label": "Tracked Medicines", "value": len(enriched), "tone": "blue"},
+            {"label": "Low Stock (Rule + AI)", "value": len(low_stock), "tone": "amber"},
+            {"label": "Out of Stock (= 0)", "value": len(out_of_stock), "tone": "red"},
+            {"label": "In Stock (Healthy)", "value": len(healthy_stock), "tone": "green"},
         ],
         columns_per_row=4,
     )
 
-    tab_view, tab_hist, tab_import = st.tabs(["Stock Table, Filter & Reports", "Stock History Ledger", "CSV / Excel Bulk Import"])
+    # Prominent Owner Shortage & AI Alerts
+    if out_of_stock:
+        out_names = ", ".join(f"{r['medicine_name']} ({r['strength']})" for r in out_of_stock[:6])
+        more_out = f" +{len(out_of_stock) - 6} more" if len(out_of_stock) > 6 else ""
+        st.error(
+            f"🚨 OWNER OUT-OF-STOCK ALERT ({len(out_of_stock)}): {out_names}{more_out}. "
+            f"Suggested AI Restock: {sum(int(r['ai_reorder_qty']) for r in out_of_stock)} pack(s)."
+        )
+    if low_stock:
+        low_names = ", ".join(
+            f"{r['medicine_name']} ({r['qty']}/{r['min_stock']} · {r['ai_days_left']}d)"
+            for r in low_stock[:6]
+        )
+        more_low = f" +{len(low_stock) - 6} more" if len(low_stock) > 6 else ""
+        st.warning(
+            f"⚠️ OWNER LOW-STOCK AI/ML ALERT ({len(low_stock)}): {low_names}{more_low}. "
+            f"Suggested AI Reorder Total: {sum(int(r['ai_reorder_qty']) for r in low_stock)} pack(s)."
+        )
+    if enriched and not out_of_stock and not low_stock:
+        st.success(f"✅ All {len(enriched)} tracked medicine(s) at {pharmacy['name']} are above minimum thresholds & AI demand risk.")
+
+    tab_view, tab_hist, tab_import = st.tabs(
+        ["🤖 AI / ML Stock Control & Alerts", "📜 Stock History Ledger", "📥 CSV / Excel Bulk Import"]
+    )
 
     with tab_view:
-        if not items:
-            st.info("No medicines in inventory yet.")
+        if not enriched:
+            st.info("No medicines in this list yet. Add or update medicines in **Medicine Management** or switch to All Store Stock.")
         else:
-            f1, f2, f3 = st.columns([2, 1.3, 1.2])
+            f1, f2, f3 = st.columns([1.8, 1.35, 1.65])
             with f1:
-                inv_q = st.text_input("Search Medicine / Batch / Category", placeholder="Type medicine name or batch...", key="inv_search_q")
+                inv_q = st.text_input("Search Medicine / Category", placeholder="Type medicine name...", key="inv_search_q")
             with f2:
                 status_f = st.selectbox(
-                    "Filter Status",
-                    options=["All", "In Stock (>0)", "Low Stock", "Out of Stock (=0)", "Expired", "Near Expiry (<=30d)"],
+                    "Filter Stock Status",
+                    options=[
+                        "All (Low & Out on Top)",
+                        "Low Stock & Out of Stock",
+                        "Low Stock Only",
+                        "Out of Stock (=0)",
+                        "AI / ML High Risk",
+                        "In Stock (>0)",
+                    ],
                     key="inv_status_f",
                 )
             with f3:
                 sort_by = st.selectbox(
-                    "Sort By",
-                    options=["Name (A-Z)", "Quantity (Low-High)", "Selling Price (High-Low)", "Expiry Date (Soonest)"],
+                    "Sort Order (Low Stock Always Comes Up First)",
+                    options=[
+                        "Increasing Stock (Low → High, Low Stock on Top)",
+                        "Decreasing Stock (High → Low, Low Stock on Top)",
+                        "AI / ML Stock-Out Risk First",
+                        "Medicine Name (A–Z, Low Stock on Top)",
+                    ],
                     key="inv_sort_f",
                 )
 
-            filtered = items
+            filtered = enriched
             if inv_q.strip():
                 ql = inv_q.strip().lower()
                 filtered = [
                     r for r in filtered
                     if ql in r["medicine_name"].lower()
-                    or ql in r["batch_number"].lower()
                     or ql in (r.get("category") or "").lower()
+                    or ql in (r.get("strength") or "").lower()
                 ]
-            if status_f == "In Stock (>0)":
-                filtered = [r for r in filtered if int(r["quantity"]) > 0]
-            elif status_f == "Low Stock":
-                filtered = [r for r in filtered if 0 < int(r["quantity"]) <= int(r["min_stock_level"])]
+            if status_f == "Low Stock & Out of Stock":
+                filtered = [r for r in filtered if r["needs_alert"]]
+            elif status_f == "Low Stock Only":
+                filtered = [r for r in filtered if r["is_low_stock"]]
             elif status_f == "Out of Stock (=0)":
-                filtered = [r for r in filtered if int(r["quantity"]) == 0]
-            elif status_f == "Expired":
-                filtered = [r for r in filtered if is_expired(r["expiry_date"])]
-            elif status_f == "Near Expiry (<=30d)":
-                filtered = [r for r in filtered if _is_near_expiry(r["expiry_date"], days=30)]
+                filtered = [r for r in filtered if r["is_out_of_stock"]]
+            elif status_f == "AI / ML High Risk":
+                filtered = [r for r in filtered if r["ai_risk_level"] in ("Critical", "High")]
+            elif status_f == "In Stock (>0)":
+                filtered = [r for r in filtered if r["qty"] > 0]
 
-            if sort_by == "Quantity (Low-High)":
-                filtered.sort(key=lambda r: int(r["quantity"]))
-            elif sort_by == "Selling Price (High-Low)":
-                filtered.sort(key=lambda r: float(r["price"]), reverse=True)
-            elif sort_by == "Expiry Date (Soonest)":
-                filtered.sort(key=lambda r: r["expiry_date"])
-            else:
-                filtered.sort(key=lambda r: (r["medicine_name"].lower(), r["strength"]))
+            filtered = sort_enriched_inventory(filtered, sort_by)
 
             df = pd.DataFrame([
                 {
-                    "ID": r["inventory_id"],
-                    "Medicine": f"{r['medicine_name']} ({r['strength']} · {r['dosage_form']})",
-                    "Category": r.get("category") or "General",
-                    "Batch": r["batch_number"],
-                    "Expiry": r["expiry_date"],
-                    "Qty": int(r["quantity"]),
-                    "Min": int(r["min_stock_level"]),
-                    "Buy Price": format_inr(float(r.get("purchase_price") or 0.0)),
-                    "Sell Price": format_inr(r["price"]),
-                    "Status": (
-                        "Expired" if is_expired(r["expiry_date"]) else
-                        "Out of Stock" if int(r["quantity"]) == 0 else
-                        "Low Stock" if int(r["quantity"]) <= int(r["min_stock_level"]) else
-                        "Near Expiry" if _is_near_expiry(r["expiry_date"], 30) else
-                        "Healthy"
-                    ),
+                    "#": idx,
+                    "Medicine Name": r["medicine_name"],
+                    "Strength & Form": f"{r['strength']} · {r['dosage_form']}",
+                    "Price per Pack (₹)": format_inr(r["price"]),
+                    "Quantity": int(r["qty"]),
+                    "Minimum Stock": int(r["min_stock"]),
+                    "Stock Status": r["stock_status"],
+                    "AI / ML Risk": r["ai_risk_level"],
+                    "Est. Days Left": float(r["ai_days_left"]),
+                    "AI Reorder Qty": int(r["ai_reorder_qty"]),
+                    "AI Engine": r["ai_method"],
                     "Updated": format_timestamp_short(r["updated_at"]),
                 }
-                for r in filtered
+                for idx, r in enumerate(filtered, start=1)
             ])
-            st.dataframe(df, width="stretch", hide_index=True)
 
-            ex1, ex2 = st.columns(2)
-            with ex1:
-                st.download_button(
-                    "📥 Export Inventory Report (CSV)",
-                    data=dataframe_to_csv_bytes(df),
-                    file_name=f"inventory_report_{pharmacy['pharmacy_id']}.csv",
-                    mime="text/csv",
+            if df.empty:
+                st.info("No medicines match the current search/filter criteria.")
+            else:
+                st.dataframe(
+                    _style_stock_control_df(df),
                     width="stretch",
+                    hide_index=True,
+                    key=f"inv_main_styled_df_{pharmacy['pharmacy_id']}",
                 )
-            with ex2:
-                st.download_button(
-                    "📊 Export Inventory Report (Excel)",
-                    data=dataframe_to_excel_bytes(df, sheet_name="Inventory"),
-                    file_name=f"inventory_report_{pharmacy['pharmacy_id']}.xlsx",
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    width="stretch",
-                )
+
+                ex1, ex2 = st.columns(2)
+                with ex1:
+                    st.download_button(
+                        "📥 Export Stock Control Report (CSV)",
+                        data=dataframe_to_csv_bytes(df),
+                        file_name=f"stock_control_report_{pharmacy['pharmacy_id']}.csv",
+                        mime="text/csv",
+                        width="stretch",
+                    )
+                with ex2:
+                    st.download_button(
+                        "📊 Export Stock Control Report (Excel)",
+                        data=dataframe_to_excel_bytes(df, sheet_name="StockControl"),
+                        file_name=f"stock_control_report_{pharmacy['pharmacy_id']}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        width="stretch",
+                    )
 
     with tab_hist:
         hist_rows = get_pharmacy_stock_history(pharmacy["pharmacy_id"])
         if not hist_rows:
-            st.info("No stock movements recorded yet. Stock changes from sales, restocks, edits, and reservations appear here.")
+            st.info("No stock movements recorded yet. Stock changes from sales, updates, and reservations appear here.")
         else:
             hdf = pd.DataFrame([
                 {
@@ -922,13 +1566,10 @@ def render_inventory_management(user: dict[str, Any]) -> None:
                     "Before": h["quantity_before"],
                     "Change": f"{h['quantity_change']:+d}",
                     "After": h["quantity_after"],
-                    "Reference": h["reference_note"],
-                    "Actor": h["actor_name"],
-                    "Time": format_timestamp_short(h["created_at"]),
                 }
                 for h in hist_rows
             ])
-            st.dataframe(hdf, width="stretch", hide_index=True)
+            st.dataframe(hdf, width="stretch", hide_index=True, key=f"inv_hist_df_{pharmacy['pharmacy_id']}")
             st.download_button(
                 "📥 Download Stock History CSV",
                 data=dataframe_to_csv_bytes(hdf),
@@ -937,21 +1578,36 @@ def render_inventory_management(user: dict[str, Any]) -> None:
             )
 
     with tab_import:
-        st.markdown("Import multiple medicines from `.csv` or `.xlsx` using Pandas & Openpyxl.")
+        imp_flash = st.session_state.pop("inv_import_flash", None)
+        if imp_flash:
+            st.success(imp_flash["msg"])
+            s_info = imp_flash.get("summary") or {}
+            render_kpi_cards(
+                [
+                    {"label": "Saved to Medicine Management", "value": int(s_info.get("imported_count", 0)), "tone": "green"},
+                    {"label": "Total Stock Units", "value": int(s_info.get("total_units", 0)), "tone": "blue"},
+                    {"label": "Calculated Stock Value", "value": format_inr(float(s_info.get("total_value", 0.0))), "tone": "blue"},
+                    {
+                        "label": "Low / Out of Stock",
+                        "value": f"{int(s_info.get('low_stock_count', 0))} / {int(s_info.get('out_of_stock_count', 0))}",
+                        "tone": "amber" if (s_info.get("low_stock_count", 0) or s_info.get("out_of_stock_count", 0)) else "green",
+                    },
+                ],
+                columns_per_row=4,
+            )
+            if imp_flash.get("rows"):
+                st.dataframe(pd.DataFrame(imp_flash["rows"]), width="stretch", hide_index=True)
+
         template_df = pd.DataFrame([
             {
                 "medicine_name": "Metformin",
-                "kannada_name": "ಮೆಟ್‌ಫಾರ್ಮಿನ್",
                 "strength": "850 mg",
                 "dosage_form": "Tablet",
-                "manufacturer": "USV",
-                "category": "Diabetes Care",
-                "batch_number": "IMP-MET-01",
-                "expiry_date": "2027-10-31",
-                "quantity": 60,
-                "purchase_price": 38.00,
                 "price": 52.00,
+                "quantity": 60,
                 "min_stock_level": 15,
+                "category": "Diabetes Care",
+                "manufacturer": "USV",
             }
         ])
         d1, d2 = st.columns(2)
@@ -959,20 +1615,20 @@ def render_inventory_management(user: dict[str, Any]) -> None:
             st.download_button(
                 "Download Sample CSV Template",
                 data=dataframe_to_csv_bytes(template_df),
-                file_name="medifind_inventory_template.csv",
+                file_name="medifind_medicine_template.csv",
                 mime="text/csv",
                 width="stretch",
             )
         with d2:
             st.download_button(
                 "Download Sample Excel Template",
-                data=dataframe_to_excel_bytes(template_df, sheet_name="InventoryTemplate"),
-                file_name="medifind_inventory_template.xlsx",
+                data=dataframe_to_excel_bytes(template_df, sheet_name="MedicineList"),
+                file_name="medifind_medicine_template.xlsx",
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 width="stretch",
             )
 
-        uploaded_file = st.file_uploader("Upload CSV or Excel (.xlsx) Inventory File", type=["csv", "xlsx"])
+        uploaded_file = st.file_uploader("Upload CSV or Excel (.xlsx) Medicine List", type=["csv", "xlsx"])
         if uploaded_file is not None:
             try:
                 upload_df = (
@@ -980,179 +1636,115 @@ def render_inventory_management(user: dict[str, Any]) -> None:
                     if uploaded_file.name.lower().endswith(".csv")
                     else pd.read_excel(BytesIO(uploaded_file.getvalue()), engine="openpyxl")
                 )
-                st.dataframe(upload_df.head(20), width="stretch", hide_index=True)
-                if st.button("Validate & Import into Database", type="primary", width="stretch"):
-                    imported, errs = import_inventory_dataframe(
+                calc_rows, calc_errs, calc_summary = preview_medicine_import_calculations(pharmacy["pharmacy_id"], upload_df)
+                if calc_rows:
+                    render_kpi_cards(
+                        [
+                            {"label": "Detected Medicines", "value": int(calc_summary.get("row_count", 0)), "tone": "blue"},
+                            {"label": "Calculated Units", "value": int(calc_summary.get("total_units", 0)), "tone": "blue"},
+                            {"label": "Calculated Total Value", "value": format_inr(float(calc_summary.get("total_value", 0.0))), "tone": "green"},
+                            {
+                                "label": "Low / Out Detected",
+                                "value": f"{int(calc_summary.get('low_stock_count', 0))} / {int(calc_summary.get('out_of_stock_count', 0))}",
+                                "tone": "amber" if (calc_summary.get("low_stock_count", 0) or calc_summary.get("out_of_stock_count", 0)) else "green",
+                            },
+                        ],
+                        columns_per_row=4,
+                    )
+                    calc_preview_df = pd.DataFrame([
+                        {
+                            "Medicine Name": r["medicine_name"],
+                            "Strength & Form": f"{r['strength']} · {r['dosage_form']}",
+                            "Price per Pack (₹)": format_inr(r["price"]),
+                            "Quantity": int(r["quantity"]),
+                            "Minimum Stock": int(r["min_stock_level"]),
+                            "Stock Value (₹)": format_inr(r["stock_value"]),
+                            "Calculated Status": r["calc_status"],
+                            "Est. Days Left": float(r["est_days_left"]),
+                            "AI Reorder Qty": int(r["recommended_reorder"]),
+                        }
+                        for r in calc_rows
+                    ])
+                    st.dataframe(calc_preview_df, width="stretch", hide_index=True, key=f"inv_imp_calc_df_{pharmacy['pharmacy_id']}")
+                else:
+                    st.dataframe(upload_df.head(20), width="stretch", hide_index=True)
+
+                if calc_errs:
+                    st.warning("Validation notes:\n" + "\n".join(calc_errs[:10]))
+
+                if st.button("📊 Calculate & Save to Medicine Management", type="primary", width="stretch"):
+                    imported, errs, saved_rows, summary = calculate_and_import_medicine_list(
                         owner_id=user["user_id"],
                         owner_name=user["full_name"],
                         pharmacy_id=pharmacy["pharmacy_id"],
                         df=upload_df,
                     )
                     if imported > 0:
-                        st.success(f"Imported/updated {imported} inventory record(s) successfully!")
+                        for iid in summary.get("saved_ids", []):
+                            _record_recent_session_id(iid)
+                        st.session_state["inv_import_flash"] = {
+                            "msg": f"Calculated and saved {imported} medicine(s) to Medicine Management & Inventory Stock Control!",
+                            "summary": summary,
+                            "rows": [
+                                {
+                                    "Medicine Name": r["medicine_name"],
+                                    "Price per Pack (₹)": format_inr(r["price"]),
+                                    "Quantity": int(r["quantity"]),
+                                    "Minimum Stock": int(r["min_stock_level"]),
+                                    "Stock Value (₹)": format_inr(r["stock_value"]),
+                                    "Status": r["calc_status"],
+                                }
+                                for r in saved_rows
+                            ],
+                        }
+                        st.rerun()
                     if errs:
                         st.error("Validation issues encountered:\n" + "\n".join(errs[:15]))
             except Exception as exc:
                 st.error(f"Could not read uploaded file: {exc}")
 
 
-def render_suppliers_and_purchases(user: dict[str, Any]) -> None:
-    """Manage Pharmacy Suppliers and Purchase Orders to add stock cleanly."""
+def render_low_stock_alerts(user: dict[str, Any]) -> None:
+    """Render AI/ML Low Stock & Out-of-Stock Alerts for the active pharmacy (sorted Low Stock first)."""
     render_section_header(
-        "🚚 Suppliers & Purchase Orders",
-        "Add wholesale medicine suppliers and receive purchased stock directly into Inventory with Stock History tracking.",
+        "⚠️ AI / ML Low Stock & Out-of-Stock Alerts",
+        "Automated shortage & out-of-stock alerts across Medicine Management items using stock thresholds and demand prediction.",
     )
     pharmacy = render_pharmacy_selector(user["user_id"])
     if pharmacy is None:
         st.warning("Register a pharmacy first.")
         return
 
-    c_po, c_sup = st.columns([1.25, 1.0])
-    items = get_pharmacy_inventory(pharmacy["pharmacy_id"])
-    suppliers = get_pharmacy_suppliers(pharmacy["pharmacy_id"])
+    all_items = get_pharmacy_inventory(pharmacy["pharmacy_id"])
+    saved_items = get_saved_pharmacy_medicines(pharmacy["pharmacy_id"])
+    target_items = saved_items if saved_items else all_items
 
-    with c_po:
-        with st.container(border=True):
-            st.markdown("#### 📥 Receive Purchased Stock (Purchase Order)")
-            if not items:
-                st.info("Add a medicine under Medicine Management first before creating a Purchase Order.")
-            else:
-                inv_map = {r["inventory_id"]: r for r in items}
-                sup_opts = {0: "Direct Walk-In Wholesale"} | {s["supplier_id"]: s["name"] for s in suppliers}
-                prefill_inv_id = st.session_state.pop("po_prefill_inv_id", None)
-                inv_keys = list(inv_map.keys())
-                def_idx = inv_keys.index(prefill_inv_id) if prefill_inv_id in inv_keys else 0
-                prefill_qty = int(st.session_state.pop("po_prefill_qty", 30))
+    enriched = sort_enriched_inventory(analyze_inventory_with_ml(pharmacy["pharmacy_id"], target_items), "Increasing")
+    out_items = [r for r in enriched if r["is_out_of_stock"]]
+    low_items = [r for r in enriched if r["is_low_stock"]]
+    alert_items = [r for r in enriched if r["needs_alert"]]
 
-                with st.form("po_receive_form"):
-                    sel_iid = st.selectbox(
-                        "Medicine Batch",
-                        options=inv_keys,
-                        index=def_idx,
-                        format_func=lambda iid: f"{inv_map[iid]['medicine_name']} ({inv_map[iid]['strength']}) · Batch {inv_map[iid]['batch_number']} [Now: {inv_map[iid]['quantity']}]",
-                    )
-                    sel_sup = st.selectbox("Supplier", options=list(sup_opts.keys()), format_func=lambda k: sup_opts[k])
-                    p1, p2, p3 = st.columns(3)
-                    with p1:
-                        add_qty = st.number_input("Purchased Qty", min_value=1, value=max(1, prefill_qty), step=1)
-                    with p2:
-                        u_cost = st.number_input("Unit Cost (₹)", min_value=0.0, value=float(inv_map[sel_iid].get("purchase_price") or 15.0), step=0.5)
-                    with p3:
-                        new_exp = st.text_input("New Expiry (YYYY-MM-DD)", value=inv_map[sel_iid]["expiry_date"])
-                    po_notes = st.text_input("Invoice / PO Notes", placeholder="e.g., Supplier Bill #SP-894")
-
-                    if st.form_submit_button("✅ Receive Stock & Log PO", type="primary", width="stretch"):
-                        ok, msg, _ = record_purchase_restock(
-                            owner_id=user["user_id"],
-                            owner_name=user["full_name"],
-                            pharmacy_id=pharmacy["pharmacy_id"],
-                            inventory_id=sel_iid,
-                            supplier_id=sel_sup if sel_sup != 0 else None,
-                            added_qty=int(add_qty),
-                            unit_cost=float(u_cost),
-                            new_expiry=new_exp,
-                            notes=po_notes,
-                        )
-                        if ok:
-                            st.success(msg)
-                            st.rerun()
-                        else:
-                            st.error(msg)
-
-    with c_sup:
-        with st.container(border=True):
-            st.markdown("#### 🏢 Add New Supplier")
-            with st.form("add_supplier_form"):
-                s_name = st.text_input("Supplier Name *", placeholder="e.g., Bengaluru Medico Wholesale")
-                s_contact = st.text_input("Contact Person", placeholder="e.g., Ramesh Kumar")
-                s_phone = st.text_input("Phone", placeholder="e.g., 08023456789")
-                s_email = st.text_input("Email", placeholder="orders@supplier.com")
-                s_addr = st.text_input("Address", placeholder="City wholesale market")
-                if st.form_submit_button("➕ Save Supplier", type="secondary", width="stretch"):
-                    ok, msg, _ = create_supplier(
-                        user["user_id"], pharmacy["pharmacy_id"], s_name, s_contact, s_phone, s_email, s_addr
-                    )
-                    if ok:
-                        st.success(msg)
-                        st.rerun()
-                    else:
-                        st.error(msg)
-
-    render_section_header("Purchase Order History")
-    po_rows = get_pharmacy_purchase_orders(pharmacy["pharmacy_id"])
-    if po_rows:
-        po_df = pd.DataFrame([
-            {
-                "PO #": p["po_id"],
-                "Supplier": p["supplier_name"],
-                "Medicine": f"{p['medicine_name']} ({p['strength']})",
-                "Batch": p["batch_number"],
-                "Qty Added": p["ordered_qty"],
-                "Unit Cost": format_inr(p["unit_cost"]),
-                "Total Cost": format_inr(p["total_cost"]),
-                "Expiry": p["expiry_date"],
-                "Status": p["status"],
-                "Received": format_timestamp_short(p["received_at"] or p["created_at"]),
-            }
-            for p in po_rows
-        ])
-        st.dataframe(po_df, width="stretch", hide_index=True)
+    if not alert_items:
+        st.success(f"All medicines at {pharmacy['name']} are currently healthy above minimum stock thresholds & AI demand risk!")
     else:
-        st.info("No purchase orders recorded yet.")
+        if out_items:
+            st.error(f"🚨 Out-of-Stock Alert: {len(out_items)} medicine(s) have 0 stock remaining!")
+        if low_items:
+            st.warning(f"⚠️ Low Stock AI/ML Alert: {len(low_items)} medicine(s) are low in stock or predicted to run low within 7 days.")
 
-
-def render_low_stock_alerts(user: dict[str, Any]) -> None:
-    """Render Low Stock, Out-of-Stock, Expired, and Near-Expiry Alerts for the active pharmacy."""
-    render_section_header("⚠️ Low Stock, Out-of-Stock & Expiry Alerts", "Monitor shortages, out-of-stock SKUs, and expired/near-expiry batches.")
-    pharmacy = render_pharmacy_selector(user["user_id"])
-    if pharmacy is None:
-        st.warning("Register a pharmacy first.")
-        return
-
-    items = get_pharmacy_inventory(pharmacy["pharmacy_id"])
-    out_items = [r for r in items if int(r["quantity"]) == 0]
-    low_items = [r for r in items if int(r["quantity"]) <= int(r["min_stock_level"])]
-    exp_items = [r for r in items if is_expired(r["expiry_date"])]
-    near_exp = [r for r in items if _is_near_expiry(r["expiry_date"], 30)]
-
-    if not low_items and not out_items:
-        st.success(f"All medicines at {pharmacy['name']} are currently above minimum stock thresholds!")
-    else:
-        st.warning(f"{len(low_items)} medicine(s) at or below minimum stock level ({len(out_items)} completely out of stock).")
         df = pd.DataFrame([
             {
-                "Medicine": f"{r['medicine_name']} ({r['strength']} · {r['dosage_form']})",
-                "Current Quantity": r["quantity"],
-                "Minimum Stock": r["min_stock_level"],
-                "Alert Status": "Out of Stock" if r["quantity"] == 0 else "Critical Low" if r["quantity"] <= r["min_stock_level"] * 0.5 else "Low Stock",
+                "Medicine Name": r["medicine_name"],
+                "Strength & Form": f"{r['strength']} · {r['dosage_form']}",
+                "Price per Pack (₹)": format_inr(r["price"]),
+                "Quantity": int(r["qty"]),
+                "Minimum Stock": int(r["min_stock"]),
+                "Stock Status": r["stock_status"],
+                "AI / ML Risk": r["ai_risk_level"],
+                "Est. Days Left": float(r["ai_days_left"]),
+                "AI Reorder Qty": int(r["ai_reorder_qty"]),
                 "Last Updated": format_timestamp_short(r["updated_at"]),
             }
-            for r in low_items
+            for r in alert_items
         ])
-        st.dataframe(df, width="stretch", hide_index=True)
-
-    if exp_items:
-        st.error(f"Expired Inventory Alert: {len(exp_items)} batch(es) past expiry date!")
-        exp_df = pd.DataFrame([
-            {
-                "Medicine": f"{r['medicine_name']} ({r['strength']})",
-                "Batch": r["batch_number"],
-                "Expiry Date": r["expiry_date"],
-                "Recorded Qty": r["quantity"],
-            }
-            for r in exp_items
-        ])
-        st.dataframe(exp_df, width="stretch", hide_index=True)
-
-    if near_exp:
-        st.warning(f"Near-Expiry Alert (<= 30 days): {len(near_exp)} batch(es) expiring soon.")
-        ne_df = pd.DataFrame([
-            {
-                "Medicine": f"{r['medicine_name']} ({r['strength']})",
-                "Batch": r["batch_number"],
-                "Expiry Date": r["expiry_date"],
-                "Recorded Qty": r["quantity"],
-            }
-            for r in near_exp
-        ])
-        st.dataframe(ne_df, width="stretch", hide_index=True)
+        st.dataframe(_style_stock_control_df(df), width="stretch", hide_index=True)

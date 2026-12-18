@@ -2,7 +2,8 @@
 
 import streamlit as st
 
-from authentication.auth import login_user, refresh_session_user
+from authentication.api_client import api_request
+from authentication.auth import refresh_session_user
 from authentication.security import check_role_access
 from customer.dashboard import render_ai_health_assistant, render_customer_home, render_customer_profile
 from customer.reservations import render_customer_reservations
@@ -67,7 +68,7 @@ if session_user is None:
             f'<small style="color:#0E9F6E;font-weight:700;">Find &bull; Check &bull; Care</small></div></div>'
             f'<ul class="mf-portal-list">'
             f"<li><b>Smart Search:</b> English &amp; Kannada with RapidFuzz typo correction.</li>"
-            f"<li><b>Nearby Pharmacies:</b> OpenStreetMap distances &amp; recorded stock.</li>"
+            f"<li><b>Live GPS &amp; Google Maps:</b> Detect GPS location, Area/PIN search &amp; directions.</li>"
             f"<li><b>Package Scanner:</b> EasyOCR printed label extraction &amp; confirmation.</li>"
             f"<li><b>AI Health Assistant:</b> Safety-first symptom guidance &amp; 112/108 alerts.</li>"
             f"<li><b>Reservations:</b> Reserve medicines and track pickup status live.</li>"
@@ -76,21 +77,49 @@ if session_user is None:
         st.info("**Demo Customer Login (DEMO DATA):** Mobile `9876543210` | Password `Customer@123`")
 
     with col_auth:
-        tab_login, tab_reg = st.tabs(["Customer Sign In", "Customer Registration"])
-        with tab_login:
-            with st.form("cust_login_form"):
-                mob = st.text_input("Registered Mobile Number", placeholder="e.g., 9876543210")
-                pw = st.text_input("Password", type="password", placeholder="Enter your password")
-                if st.form_submit_button("Sign In to Customer Portal", type="primary", width="stretch"):
-                    ok, msg, user = login_user(mob, pw, expected_role="customer")
-                    if ok:
-                        st.session_state["auth_user"] = user
-                        st.session_state["cust_page"] = "Home"
+        if "customer_auth_view" not in st.session_state:
+            st.session_state["customer_auth_view"] = "login"
+        auth_view = st.session_state["customer_auth_view"]
+
+        if auth_view == "login":
+            with st.container(border=True):
+                render_html('<div style="font-weight:800;font-size:1.08rem;color:#0B2545;margin-bottom:0.35rem;">🛒 Customer Sign In</div>')
+                with st.form("cust_login_form"):
+                    mob = st.text_input("Registered Mobile Number", placeholder="e.g., 9876543210")
+                    pw = st.text_input("Password", type="password", placeholder="Enter your password")
+                    if st.form_submit_button("Sign In to Customer Portal", type="primary", width="stretch"):
+                        code, res = api_request(
+                            "POST",
+                            "/api/auth/login",
+                            payload={"mobile": mob, "password": pw, "role": "customer"},
+                        )
+                        if code == 200 and res.get("user"):
+                            st.session_state["auth_user"] = res["user"]
+                            st.session_state["customer_jwt"] = res.get("token", "")
+                            st.session_state["cust_page"] = "Home"
+                            st.rerun()
+                        else:
+                            st.error(res.get("message", "Invalid mobile number or password."))
+
+                st.divider()
+                nav_l, nav_r = st.columns([1.8, 1.5], vertical_alignment="center")
+                with nav_l:
+                    st.caption("Don't have an account?")
+                with nav_r:
+                    if st.button("Register as Customer →", key="cust_goto_register_btn", type="secondary", width="stretch"):
+                        st.session_state["customer_auth_view"] = "register"
                         st.rerun()
-                    else:
-                        st.error(msg)
-        with tab_reg:
-            render_registration_panel("customer", "Customer")
+        else:
+            with st.container(border=True):
+                render_registration_panel("customer", "Customer")
+                st.divider()
+                nv1, nv2 = st.columns([2.2, 1.5], vertical_alignment="center")
+                with nv1:
+                    st.caption("Already have an account?")
+                with nv2:
+                    if st.button("← Sign In", key="cust_reg_to_login_btn", type="secondary", width="stretch"):
+                        st.session_state["customer_auth_view"] = "login"
+                        st.rerun()
 
 elif not check_role_access(session_user, ("customer",)):
     render_brand_sidebar_header("Access Restricted", session_user)

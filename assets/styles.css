@@ -783,3 +783,236 @@ button[kind="secondaryFormSubmit"]:hover,
     .mf-soft-hero-text h1 { font-size: 1.45rem !important; }
     .mf-soft-hero-text { padding-bottom: 0; }
 }
+
+/* Live GPS Locator Bar */
+.mf-gps-box {
+    background: linear-gradient(135deg, #FFFFFF 0%, #F0F7FF 62%, #ECFDF5 100%);
+    border: 1.5px solid #BFDBFE;
+    border-radius: 16px;
+    padding: 0.95rem 1.15rem;
+    box-shadow: 0 4px 14px rgba(14, 92, 214, 0.08);
+    box-sizing: border-box;
+    width: 100%;
+    margin-bottom: 0.35rem;
+}
+.mf-gps-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+}
+.mf-gps-info {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    min-width: 240px;
+    flex: 1 1 340px;
+}
+.mf-gps-title-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.55rem;
+}
+.mf-gps-title {
+    font-size: 1.02rem;
+    font-weight: 800;
+    color: #0B2545;
+}
+.mf-gps-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    padding: 0.18rem 0.65rem;
+    border-radius: 999px;
+    font-size: 0.76rem;
+    font-weight: 700;
+}
+.mf-gps-pill-ok { background: #DCFCE7; color: #065F46; border: 1px solid #86EFAC; }
+.mf-gps-pill-wait { background: #E0F2FE; color: #075985; border: 1px solid #7DD3FC; }
+.mf-gps-pill-err { background: #FEE2E2; color: #991B1B; border: 1px solid #FCA5A5; }
+.mf-gps-coords {
+    font-size: 0.88rem;
+    color: #1E293B;
+    font-weight: 600;
+    line-height: 1.45;
+}
+.mf-gps-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.55rem;
+}
+.mf-gps-btn {
+    border: none;
+    border-radius: 10px;
+    padding: 0.54rem 1.02rem;
+    font-size: 0.88rem;
+    font-weight: 700;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    transition: transform 0.12s ease, box-shadow 0.12s ease, background 0.15s ease;
+    white-space: nowrap;
+}
+.mf-gps-btn:disabled { opacity: 0.62; cursor: wait; }
+.mf-gps-btn-primary {
+    background: #0E5CD6;
+    color: #FFFFFF;
+    box-shadow: 0 2px 8px rgba(14, 92, 214, 0.25);
+}
+.mf-gps-btn-primary:hover:not(:disabled) { background: #0A43A3; transform: translateY(-1px); }
+.mf-gps-btn-secondary {
+    background: #ECFDF5;
+    color: #065F46;
+    border: 1.5px solid #6EE7B7;
+}
+.mf-gps-btn-secondary:hover:not(:disabled) { background: #D1FAE5; transform: translateY(-1px); }
+.mf-gps-btn-ghost {
+    background: #FFFFFF;
+    color: #334155;
+    border: 1px solid #CBD5E1;
+}
+.mf-gps-btn-ghost:hover:not(:disabled) { background: #F8FAFC; }
+.mf-gps-controls-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.6rem;
+    margin-top: 0.6rem;
+    padding-top: 0.5rem;
+    border-top: 1px solid #DCE8F6;
+    font-size: 0.83rem;
+    color: #334155;
+}
+.mf-gps-consent-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.42rem;
+    cursor: pointer;
+    font-weight: 600;
+    color: #0F172A;
+}
+.mf-gps-banner {
+    margin-top: 0.55rem;
+    border-radius: 10px;
+    padding: 0.58rem 0.8rem;
+    font-size: 0.85rem;
+    font-weight: 600;
+    line-height: 1.45;
+    display: none;
+}
+.mf-gps-banner-loading {
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+    background: #EFF6FF;
+    border: 1px solid #93C5FD;
+    color: #1E40AF;
+}
+.mf-gps-banner-error {
+    display: block;
+    background: #FEF2F2;
+    border: 1px solid #FCA5A5;
+    color: #991B1B;
+}
+.mf-gps-spinner {
+    width: 15px;
+    height: 15px;
+    border: 2.5px solid #93C5FD;
+    border-top-color: #0E5CD6;
+    border-radius: 50%;
+    animation: mfSpin 0.8s linear infinite;
+    flex-shrink: 0;
+}
+@keyframes mfSpin { to { transform: rotate(360deg); } }
+
+/* Interactive Google Maps / OSM Card */
+.mf-gmap-box {
+    background: #FFFFFF;
+    border: 1.5px solid #DCE6F2;
+    border-radius: 14px;
+    overflow: hidden;
+    box-shadow: 0 4px 14px rgba(15, 23, 42, 0.06);
+    width: 100%;
+    box-sizing: border-box;
+}
+.mf-gmap-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    padding: 0.58rem 0.9rem;
+    background: linear-gradient(90deg, #F8FBFF 0%, #ECFDF5 100%);
+    border-bottom: 1px solid #DCE6F2;
+    font-size: 0.84rem;
+    font-weight: 700;
+    color: #0B2545;
+}
+.mf-gmap-badge-google {
+    display: inline-block;
+    background: #DBEAFE;
+    color: #1E40AF;
+    border: 1px solid #93C5FD;
+    padding: 0.14rem 0.6rem;
+    border-radius: 999px;
+    font-size: 0.74rem;
+    font-weight: 700;
+}
+.mf-gmap-badge-osm {
+    display: inline-block;
+    background: #FEF3C7;
+    color: #92400E;
+    border: 1px solid #FCD34D;
+    padding: 0.14rem 0.6rem;
+    border-radius: 999px;
+    font-size: 0.74rem;
+    font-weight: 700;
+}
+.mf-gmap-legend {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: #334155;
+}
+.mf-dot-blue { display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: #1D4ED8; border: 2px solid #FFFFFF; box-shadow: 0 0 0 1px #1D4ED8; margin-right: 4px; vertical-align: middle; }
+.mf-dot-green { display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: #0E9F6E; border: 2px solid #FFFFFF; box-shadow: 0 0 0 1px #0E9F6E; margin-right: 4px; vertical-align: middle; }
+.mf-gmap-alert {
+    padding: 0.52rem 0.85rem;
+    font-size: 0.82rem;
+    font-weight: 600;
+    background: #FFFBEB;
+    color: #92400E;
+    border-bottom: 1px solid #FDE68A;
+    display: none;
+}
+.mf-gmap-canvas {
+    width: 100%;
+    height: 360px;
+    min-height: 280px;
+    background: #E8F1FA;
+    position: relative;
+}
+.mf-gmap-popup-btn {
+    display: inline-block;
+    margin-top: 6px;
+    padding: 4px 10px;
+    border-radius: 7px;
+    font-size: 12px;
+    font-weight: 700;
+    text-decoration: none;
+    cursor: pointer;
+}
+.mf-gmap-popup-dir { background: #0E5CD6; color: #FFFFFF !important; margin-right: 6px; }
+@media (max-width: 640px) {
+    .mf-gps-box { padding: 0.78rem 0.85rem; }
+    .mf-gps-actions { width: 100%; }
+    .mf-gps-btn { flex: 1 1 auto; justify-content: center; }
+    .mf-gmap-canvas { height: 280px; }
+}

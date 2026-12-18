@@ -1,17 +1,18 @@
 """Pharmacy Owner reservation fulfillment with atomic stock protection."""
 
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Optional, Tuple
 
 import pandas as pd
 import streamlit as st
 
+from customer.reservations import RESERVATION_POLICY_TEXT, _format_pickup_display, auto_cancel_overdue_reservations
 from database.db import fetch_all, fetch_one, transaction
 from pharmacy.inventory import _record_stock_history_conn
 from pharmacy.profile import render_pharmacy_selector
 from utils.helpers import format_inr, format_timestamp_short, log_activity
-from utils.ui_components import render_section_header
+from utils.ui_components import render_callout, render_section_header
 
 
 def update_owner_reservation_status(
@@ -52,6 +53,38 @@ def update_owner_reservation_status(
             "SELECT * FROM Reservation_Items WHERE reservation_id = ?",
             (reservation_id,),
         ).fetchall()
+
+        pickup_tm = str(res["pickup_time"] if "pickup_time" in res.keys() else "").strip()
+        if pickup_tm and new_status in ("Accepted", "Ready for Pickup", "Completed"):
+            if pickup_tm[:16] < datetime.now().strftime("%Y-%m-%d %H:%M"):
+                if cur_status in ("Accepted", "Ready for Pickup"):
+                    for item in items:
+                        inv = conn.execute("SELECT quantity FROM Inventory WHERE inventory_id = ?", (item["inventory_id"],)).fetchone()
+                        if inv is not None:
+                            cur_q = int(inv["quantity"])
+                            after_q = cur_q + int(item["quantity"])
+                            conn.execute(
+                                "UPDATE Inventory SET quantity = ?, updated_at = datetime('now', 'localtime') WHERE inventory_id = ?",
+                                (after_q, item["inventory_id"]),
+                            )
+                            _record_stock_history_conn(
+                                conn,
+                                int(res["pharmacy_id"]),
+                                int(item["inventory_id"]),
+                                int(item["medicine_id"]),
+                                "Pickup Time Expired Cancel",
+                                cur_q,
+                                after_q,
+                                f"Missed pickup after {pickup_tm} (50% advance not returned)",
+                                owner_id,
+                                owner_name,
+                            )
+                late_note = f"{res['notes'] or ''} [Auto-cancelled: Pick-up time ({pickup_tm}) passed — paid half amount not returned]".strip()
+                conn.execute(
+                    "UPDATE Reservations SET status = 'Cancelled', forfeit_on_late = 1, notes = ?, updated_at = datetime('now', 'localtime') WHERE reservation_id = ?",
+                    (late_note, reservation_id),
+                )
+                return False, f"Reservation #{reservation_id} passed pickup timing ({pickup_tm}) — cancelled automatically and paid half amount is NOT returned."
 
         if cur_status == "Pending" and new_status == "Accepted":
             for item in items:
@@ -201,17 +234,20 @@ def expire_stale_reservations(
     if ph is None or ph["owner_id"] != owner_id:
         return 0, "Unauthorized pharmacy access."
 
+    from datetime import datetime as _dt, timedelta as _td
+
+    cutoff_str = (_dt.now() - _td(hours=int(expiry_hours))).strftime("%Y-%m-%d %H:%M:%S")
     released_count = 0
     with transaction(db_path) as conn:
         stale_rows = conn.execute(
             """
-            SELECT reservation_id, status
+            SELECT reservation_id, status, notes
             FROM Reservations
             WHERE pharmacy_id = ?
               AND status IN ('Pending', 'Accepted', 'Ready for Pickup')
-              AND datetime(updated_at) <= datetime('now', 'localtime', ?)
+              AND updated_at <= ?
             """,
-            (pharmacy_id, f"-{int(expiry_hours)} hours"),
+            (pharmacy_id, cutoff_str),
         ).fetchall()
 
         for sr in stale_rows:
@@ -239,13 +275,14 @@ def expire_stale_reservations(
                             owner_id,
                             owner_name,
                         )
+            new_note = f"{sr['notes'] or ''} [Auto-expired & released]".strip()
             conn.execute(
                 """
                 UPDATE Reservations
-                SET status = 'Cancelled', notes = COALESCE(notes || ' ', '') || '[Auto-expired & released]', updated_at = datetime('now', 'localtime')
+                SET status = 'Cancelled', notes = ?, updated_at = datetime('now', 'localtime')
                 WHERE reservation_id = ?
                 """,
-                (rid,),
+                (new_note, rid),
             )
             released_count += 1
 
@@ -263,7 +300,8 @@ def expire_stale_reservations(
 
 
 def get_owner_reservations(pharmacy_id: int, db_path: Optional[str | Path] = None) -> list[dict[str, Any]]:
-    """Fetch all reservations targeting an owner's pharmacy."""
+    """Fetch all reservations for an owner's pharmacy after auto-cancelling missed-pickup reservations."""
+    auto_cancel_overdue_reservations(pharmacy_id=pharmacy_id, db_path=db_path)
     return fetch_all(
         """
         SELECT
@@ -272,12 +310,19 @@ def get_owner_reservations(pharmacy_id: int, db_path: Optional[str | Path] = Non
             r.prepayment_status,
             r.prepayment_ref,
             r.total_amount,
+            r.deposit_paid,
+            r.remaining_amount,
+            r.pickup_time,
+            r.owner_payment_number,
+            r.forfeit_on_late,
             r.notes,
             r.is_demo_data,
             r.created_at,
             r.updated_at,
             u.full_name AS customer_name,
             u.mobile AS customer_mobile,
+            p.contact_number AS pharmacy_contact,
+            ou.mobile AS owner_mobile,
             ri.quantity,
             ri.unit_price,
             i.quantity AS current_stock,
@@ -286,6 +331,8 @@ def get_owner_reservations(pharmacy_id: int, db_path: Optional[str | Path] = Non
             m.dosage_form
         FROM Reservations r
         INNER JOIN Users u ON u.user_id = r.customer_id
+        INNER JOIN Pharmacies p ON p.pharmacy_id = r.pharmacy_id
+        INNER JOIN Users ou ON ou.user_id = p.owner_id
         INNER JOIN Reservation_Items ri ON ri.reservation_id = r.reservation_id
         INNER JOIN Inventory i ON i.inventory_id = ri.inventory_id
         INNER JOIN Medicines m ON m.medicine_id = ri.medicine_id
@@ -298,12 +345,22 @@ def get_owner_reservations(pharmacy_id: int, db_path: Optional[str | Path] = Non
 
 
 def render_owner_reservations(user: dict[str, Any]) -> None:
-    """Render Pharmacy Owner reservation queue and status controls."""
-    render_section_header("📥 Customer Reservations Queue", "Accept, mark ready for pickup, or complete customer medicine orders with stock protection.")
+    """Render Pharmacy Owner reservation queue with Medicine Name, Qty, Price, Pickup Timing, Half-Amount Paid & Owner Number."""
+    render_section_header(
+        "📥 Customer Reservations Queue",
+        "Verify 50% advance deposits on your Owner Number, enforce pickup timings, and process orders cleanly.",
+    )
     pharmacy = render_pharmacy_selector(user["user_id"])
     if pharmacy is None:
         st.warning("Register a pharmacy first.")
         return
+
+    store_owner_no = str(user.get("mobile") or pharmacy.get("contact_number") or "").strip()
+    render_callout(
+        f"{RESERVATION_POLICY_TEXT} Owner Payment / Contact Number for {pharmacy['name']}: {store_owner_no}",
+        kind="warning",
+        title="Pickup Timing & 50% Non-Refundable Reservation Policy",
+    )
 
     rows = get_owner_reservations(pharmacy["pharmacy_id"])
     if not rows:
@@ -331,13 +388,15 @@ def render_owner_reservations(user: dict[str, Any]) -> None:
         {
             "ID": f"#{r['reservation_id']}",
             "Customer": r["customer_name"],
-            "Medicine": f"{r['medicine_name']} ({r['strength']})",
-            "Req Qty": r["quantity"],
-            "Stock Now": r["current_stock"],
-            "Total": format_inr(r["total_amount"]),
-            "Prepayment": r["prepayment_status"],
+            "Medicine Name": f"{r['medicine_name']} ({r['strength']})",
+            "Qty": r["quantity"],
+            "Price": format_inr(r["total_amount"]),
+            "Half Paid (50%)": format_inr(
+                float(r.get("deposit_paid") or (float(r["total_amount"]) * 0.5 if r["prepayment_status"] == "Demo Prepaid" else 0.0))
+            ),
+            "Owner No.": r.get("owner_payment_number") or store_owner_no,
+            "Pickup Timing": _format_pickup_display(r.get("pickup_time") or ""),
             "Status": r["status"],
-            "Requested": format_timestamp_short(r["created_at"]),
         }
         for r in filtered
     ])
@@ -345,16 +404,31 @@ def render_owner_reservations(user: dict[str, Any]) -> None:
 
     st.markdown("#### Process Reservations")
     for r in filtered:
+        dep_paid = float(r.get("deposit_paid") or (float(r["total_amount"]) * 0.5 if r["prepayment_status"] == "Demo Prepaid" else 0.0))
+        bal_due = round(max(0.0, float(r["total_amount"]) - dep_paid), 2)
+        owner_no = r.get("owner_payment_number") or store_owner_no
         with st.expander(
             f"#{r['reservation_id']} · {r['customer_name']} — {r['medicine_name']} {r['strength']} (Qty {r['quantity']}) · {r['status']}",
             expanded=(r["status"] == "Pending"),
         ):
             st.write(f"**Customer:** {r['customer_name']} (`{r['customer_mobile']}`)")
             st.write(
-                f"**Medicine:** {r['medicine_name']} · {r['strength']} · {r['dosage_form']} | "
-                f"**Requested:** {r['quantity']} | **Recorded Stock:** {r['current_stock']}"
+                f"**Medicine Name:** {r['medicine_name']} · {r['strength']} · {r['dosage_form']} | "
+                f"**Quantity:** {r['quantity']} | **Recorded Stock:** {r['current_stock']}"
             )
-            st.write(f"**Amount:** {format_inr(r['total_amount'])} | **Prepayment:** {r['prepayment_status']} {r['prepayment_ref']}")
+            st.write(
+                f"**Total Price:** {format_inr(r['total_amount'])} | "
+                f"**Half Amount Paid (50%):** {format_inr(dep_paid)} | "
+                f"**Balance at Pickup:** {format_inr(bal_due)}"
+            )
+            st.write(
+                f"**Owner Payment Number:** `{owner_no}` | "
+                f"**Pickup Timing Deadline:** {_format_pickup_display(r.get('pickup_time') or '')} | "
+                f"**Prepayment:** {r['prepayment_status']} {r['prepayment_ref']}"
+            )
+            st.warning(
+                "Policy: If the customer arrives after the scheduled pickup timing, the reservation is cancelled automatically and the paid half amount is NOT returned."
+            )
             if r["notes"]:
                 st.write(f"**Customer Note:** {r['notes']}")
 

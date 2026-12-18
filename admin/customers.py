@@ -128,7 +128,8 @@ def render_customer_management(admin_user: dict[str, Any]) -> None:
         SELECT
             r.reservation_id AS ID,
             p.name AS Pharmacy,
-            m.name || ' ' || m.strength AS Medicine,
+            m.name AS med_name,
+            m.strength AS med_strength,
             ri.quantity AS Qty,
             r.total_amount AS Total,
             r.status AS Status,
@@ -142,6 +143,8 @@ def render_customer_management(admin_user: dict[str, Any]) -> None:
         """,
         (sel["user_id"],),
     )
+    for r in res_history:
+        r["Medicine"] = f"{r.pop('med_name', '')} {r.pop('med_strength', '')}".strip()
     st.markdown("##### Customer Reservation History")
     if not res_history:
         st.info("This customer has no reservations yet.")

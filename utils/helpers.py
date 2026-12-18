@@ -83,3 +83,15 @@ def dataframe_to_excel_bytes(df: pd.DataFrame, sheet_name: str = "Report") -> by
         df.to_excel(writer, index=False, sheet_name=sheet_name[:31])
     buffer.seek(0)
     return buffer.getvalue()
+
+
+def multi_sheet_excel_bytes(sheets: dict[str, pd.DataFrame]) -> bytes:
+    """Serialize multiple labeled DataFrames into a single Excel (.xlsx) workbook."""
+    buffer = BytesIO()
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        for raw_name, df in sheets.items():
+            clean_name = "".join(ch if ch not in r"[]:*?/\\" else "_" for ch in str(raw_name)).strip()[:31] or "Sheet"
+            out_df = df if not df.empty else pd.DataFrame([{"Notice": "No records recorded yet."}])
+            out_df.to_excel(writer, index=False, sheet_name=clean_name)
+    buffer.seek(0)
+    return buffer.getvalue()

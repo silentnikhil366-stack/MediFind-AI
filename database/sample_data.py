@@ -9,17 +9,20 @@ from authentication.security import hash_password
 from database.db import fetch_all, fetch_one, transaction
 
 
+EXTRA_DEMO_SHOP_NAMES: tuple[str, ...] = (
+    "Arogya Seva Medical Store [DEMO]",
+    "Lifeline 24x7 Chemists [DEMO]",
+    "Cauvery Care Pharmacy [DEMO]",
+    "Sanjeevani Generic Kendra [DEMO]",
+    "Vidhana Care & Cure Pharmacy [DEMO]",
+    "Bengaluru VitalMed Chemist [DEMO]",
+)
+
 DEMO_SHOP_PLACEMENTS: dict[str, tuple[float, float, str, str]] = {
     "Sri Lakshmi Jan Aushadhi Kendra [DEMO]": (0.55, 35.0, "19, 1st Main Generic Kendra", "08041120003"),
     "GreenCare Wellness Pharmacy [DEMO]": (0.95, 125.0, "72, Cross Road Wellness Hub", "08041120004"),
     "HealthFirst Community Pharmacy [DEMO]": (1.40, 80.0, "124, Main Avenue Pharmacy", "08041120001"),
     "Namma Bengaluru Medicos [DEMO]": (1.85, 215.0, "48, 80 Feet Plaza Medicos", "08041120002"),
-    "Arogya Seva Medical Store [DEMO]": (2.30, 350.0, "14, Circle Medical Store", "08041120006"),
-    "Lifeline 24x7 Chemists [DEMO]": (2.80, 265.0, "88, Market Square Corner", "08041120007"),
-    "Cauvery Care Pharmacy [DEMO]": (3.30, 310.0, "215, Park View Enclave", "08041120008"),
-    "Sanjeevani Generic Kendra [DEMO]": (3.80, 175.0, "63, Ring Road Cross", "08041120009"),
-    "Vidhana Care & Cure Pharmacy [DEMO]": (4.25, 58.0, "301, Avenue Junction", "08041120010"),
-    "Bengaluru VitalMed Chemist [DEMO]": (4.75, 200.0, "9, Link Road Chemists", "08041120011"),
 }
 
 _DEFAULT_ANCHOR_LAT = 12.9716
@@ -34,81 +37,46 @@ def _offset_coords(center_lat: float, center_lon: float, dist_km: float, bearing
     return round(float(center_lat) + d_lat, 6), round(float(center_lon) + d_lon, 6)
 
 
-def ensure_ten_demo_pharmacies(db_path: Optional[str | Path] = None) -> None:
-    """Idempotently ensure all 10 Approved [DEMO] pharmacies and broad catalog stock exist."""
-    marker = fetch_one(
-        "SELECT pharmacy_id FROM Pharmacies WHERE name = ?",
-        ("Arogya Seva Medical Store [DEMO]",),
-        db_path=db_path,
-    )
-    if marker is not None:
-        return
-
-    owners = fetch_all(
-        "SELECT user_id FROM Users WHERE role = 'pharmacy_owner' AND is_demo_data = 1 ORDER BY user_id ASC",
-        db_path=db_path,
-    )
-    if not owners:
-        return
-    owner_ids = [int(o["user_id"]) for o in owners]
-
+def ensure_core_demo_pharmacies(db_path: Optional[str | Path] = None) -> None:
+    """Keep only the 4 core Approved [DEMO] pharmacies within 5 km (removing the 6 extra demo shops)."""
     meds = fetch_all(
         "SELECT medicine_id, name, strength FROM Medicines ORDER BY medicine_id ASC",
         db_path=db_path,
     )
-    if not meds:
-        return
-
     today = date.today()
     now_dt = datetime.now()
     exp_far = (today + timedelta(days=340)).strftime("%Y-%m-%d")
     exp_mid = (today + timedelta(days=190)).strftime("%Y-%m-%d")
     recent_ts = (now_dt - timedelta(hours=2)).strftime("%Y-%m-%d %H:%M:%S")
 
-    extra_shops = [
-        ("Arogya Seva Medical Store [DEMO]", owner_ids[0 % len(owner_ids)]),
-        ("Lifeline 24x7 Chemists [DEMO]", owner_ids[1 % len(owner_ids)]),
-        ("Cauvery Care Pharmacy [DEMO]", owner_ids[2 % len(owner_ids)]),
-        ("Sanjeevani Generic Kendra [DEMO]", owner_ids[0 % len(owner_ids)]),
-        ("Vidhana Care & Cure Pharmacy [DEMO]", owner_ids[1 % len(owner_ids)]),
-        ("Bengaluru VitalMed Chemist [DEMO]", owner_ids[2 % len(owner_ids)]),
-    ]
-
     with transaction(db_path) as conn:
-        # Place original 4 approved demo shops within 5 km of default anchor
-        for orig_name in (
-            "Sri Lakshmi Jan Aushadhi Kendra [DEMO]",
-            "GreenCare Wellness Pharmacy [DEMO]",
-            "HealthFirst Community Pharmacy [DEMO]",
-            "Namma Bengaluru Medicos [DEMO]",
-        ):
-            dist_km, bearing_deg, street, _ = DEMO_SHOP_PLACEMENTS[orig_name]
+        # Remove the 6 extra [DEMO] shops without touching real pharmacies or core 4 demo shops
+        placeholders = ",".join("?" for _ in EXTRA_DEMO_SHOP_NAMES)
+        conn.execute(
+            f"DELETE FROM Pharmacies WHERE is_demo_data = 1 AND name IN ({placeholders})",
+            EXTRA_DEMO_SHOP_NAMES,
+        )
+
+        # Backfill PIN codes if empty and keep core 4 Approved [DEMO] shops within 5 km
+        for orig_name, (dist_km, bearing_deg, _, _) in DEMO_SHOP_PLACEMENTS.items():
             lat, lon = _offset_coords(_DEFAULT_ANCHOR_LAT, _DEFAULT_ANCHOR_LON, dist_km, bearing_deg)
             conn.execute(
                 """
                 UPDATE Pharmacies
-                SET latitude = ?, longitude = ?, updated_at = ?
-                WHERE name = ? AND is_demo_data = 1
+                SET latitude = ?, longitude = ?,
+                    pincode = CASE WHEN pincode IS NULL OR pincode = '' THEN '560001' ELSE pincode END,
+                    updated_at = ?
+                WHERE name = ? AND is_demo_data = 1 AND (
+                    pincode = '' OR pincode IS NULL OR latitude IN (12.9784, 12.9352, 12.9299, 13.0031)
+                )
                 """,
                 (lat, lon, recent_ts, orig_name),
             )
 
-        # Insert 6 additional approved demo pharmacies (total = 10 approved within 5 km)
-        new_shop_ids: list[tuple[int, str]] = []
-        for idx, (shop_name, owner_id) in enumerate(extra_shops, start=6):
-            dist_km, bearing_deg, street, phone = DEMO_SHOP_PLACEMENTS[shop_name]
-            lat, lon = _offset_coords(_DEFAULT_ANCHOR_LAT, _DEFAULT_ANCHOR_LON, dist_km, bearing_deg)
-            addr = f"{street}, Near Bengaluru Central, Bengaluru 560001"
-            cur = conn.execute(
-                """
-                INSERT INTO Pharmacies (owner_id, name, address, city, contact_number, latitude, longitude, status, is_demo_data, created_at, updated_at)
-                VALUES (?, ?, ?, 'Bengaluru', ?, ?, ?, 'Approved', 1, ?, ?)
-                """,
-                (owner_id, shop_name, addr, phone, lat, lon, recent_ts, recent_ts),
-            )
-            new_shop_ids.append((int(cur.lastrowid), shop_name))
+        if not meds:
+            return
 
-        # Populate realistic varied stock across all 10 approved demo pharmacies so searches match multiple 5 km shops
+        # Ensure all 4 core Approved demo shops carry baseline inventory across core medicines
         base_prices = [19.0, 31.0, 52.0, 18.0, 82.0, 114.0, 39.0, 96.0, 21.0, 158.0, 54.0, 138.0, 94.0, 26.0]
         all_approved_demo = conn.execute(
             "SELECT pharmacy_id, name FROM Pharmacies WHERE is_demo_data = 1 AND status = 'Approved' ORDER BY pharmacy_id ASC"
@@ -123,12 +91,9 @@ def ensure_ten_demo_pharmacies(db_path: Optional[str | Path] = None) -> None:
                 ).fetchone()
                 if exists is not None:
                     continue
-                # Ensure all 10 shops stock core fever/allergy/ORS medicines (first 4 + rotated specialties)
-                if med_idx >= 4 and ((shop_idx + med_idx) % 2 == 1 and med_idx % 3 != 0):
-                    continue
                 b_price = base_prices[med_idx % len(base_prices)]
-                price = round(b_price + ((shop_idx % 5) - 2) * 1.5, 2)
-                qty = 24 + ((shop_idx * 13 + med_idx * 7) % 120)
+                price = round(b_price + ((shop_idx % 4) - 1) * 1.5, 2)
+                qty = 24 + ((shop_idx * 13 + med_idx * 7) % 100)
                 exp_dt = exp_far if med_idx % 2 == 0 else exp_mid
                 batch = f"DM{pid:02d}-M{mid:02d}"
                 conn.execute(
@@ -138,6 +103,11 @@ def ensure_ten_demo_pharmacies(db_path: Optional[str | Path] = None) -> None:
                     """,
                     (pid, mid, batch, exp_dt, qty, max(10.0, price), recent_ts),
                 )
+
+
+def ensure_ten_demo_pharmacies(db_path: Optional[str | Path] = None) -> None:
+    """Backwards-compatible alias calling ensure_core_demo_pharmacies."""
+    ensure_core_demo_pharmacies(db_path=db_path)
 
 
 def sync_demo_pharmacies_for_location(
@@ -152,15 +122,105 @@ def sync_demo_pharmacies_for_location(
     with transaction(db_path) as conn:
         for shop_name, (dist_km, bearing_deg, street, _) in DEMO_SHOP_PLACEMENTS.items():
             lat, lon = _offset_coords(center_lat, center_lon, dist_km, bearing_deg)
-            addr = f"{street}, Near {clean_place} [DEMO]"
+            addr_pin = "560066" if "whitefield" in clean_place.lower() else "560038" if "indiranagar" in clean_place.lower() else "560034" if "koramangala" in clean_place.lower() else "560011" if "jayanagar" in clean_place.lower() else "560003" if "malleswaram" in clean_place.lower() else "560100" if "electronic" in clean_place.lower() else "560102" if "hsr" in clean_place.lower() else "560064" if "yelahanka" in clean_place.lower() else "560050" if "banashankari" in clean_place.lower() else "560001"
+            addr = f"{street}, Near {clean_place}, Bengaluru {addr_pin} [DEMO]"
             conn.execute(
                 """
                 UPDATE Pharmacies
-                SET latitude = ?, longitude = ?, address = ?
+                SET latitude = ?, longitude = ?, address = ?, pincode = ?
                 WHERE name = ? AND is_demo_data = 1
                 """,
-                (lat, lon, addr, shop_name),
+                (lat, lon, addr, addr_pin, shop_name),
             )
+
+
+REAL_DEMO_MEDICINES: list[tuple[str, str, str, str, str, str, str, int, float, int, int]] = [
+    # (name, kannada_name, aliases, strength, dosage_form, manufacturer, category, requires_rx, price_per_pack, qty, min_stock)
+    ("Dolo 650", "ಡೋಲೋ 650", "Dolo 650 Tablet, Fever Tablet", "650 mg", "Tablet", "Micro Labs", "Analgesic & Antipyretic", 0, 33.50, 85, 20),
+    ("Crocin Advance", "ಕ್ರೋಸಿನ್ ಅಡ್ವಾನ್ಸ್", "Crocin Fast Release", "500 mg", "Tablet", "Haleon", "Analgesic & Antipyretic", 0, 20.00, 95, 25),
+    ("Calpol 500", "ಕ್ಯಾಲ್ಪೋಲ್ 500", "Calpol Tablet", "500 mg", "Tablet", "GSK", "Analgesic & Antipyretic", 0, 19.50, 75, 20),
+    ("Augmentin 625 Duo", "ಆಗ್ಮೆಂಟಿನ್ 625", "Amoxycillin Clavulanate 625", "625 mg", "Tablet", "GSK", "Antibiotic", 1, 223.00, 42, 12),
+    ("Azithral 500", "ಅಜಿಥ್ರಾಲ್ 500", "Azee 500 Pack", "500 mg", "Tablet", "Alembic", "Antibiotic", 1, 132.00, 38, 12),
+    ("Pan-D", "ಪ್ಯಾನ್-ಡಿ", "Pantoprazole Domperidone SR", "40 mg / 30 mg", "Capsule", "Alkem", "Gastrointestinal", 1, 199.00, 64, 15),
+    ("Omez 20", "ಒಮೆಜ್ 20", "Omeprazole 20 Capsule", "20 mg", "Capsule", "Dr. Reddy's", "Gastrointestinal", 0, 62.00, 70, 15),
+    ("Rantac 150", "ರ‍್ಯಾಂಟ್ಯಾಕ್ 150", "Ranitidine 150", "150 mg", "Tablet", "JB Chemicals", "Gastrointestinal", 0, 42.00, 90, 20),
+    ("Montair LC", "ಮಾಂಟೇರ್ ಎಲ್‌ಸಿ", "Montelukast Levocetirizine", "10 mg / 5 mg", "Tablet", "Cipla", "Allergy & Respiratory", 1, 215.00, 52, 15),
+    ("Allegra 120", "ಅಲೆಗ್ರಾ 120", "Fexofenadine 120", "120 mg", "Tablet", "Sanofi", "Antihistamine", 0, 218.00, 48, 12),
+    ("Shelcal 500", "ಶೆಲ್ಕಾಲ್ 500", "Calcium Vitamin D3 Tablet", "500 mg", "Tablet", "Torrent", "Supplements", 0, 144.00, 66, 15),
+    ("Neurobion Forte", "ನ್ಯೂರೋಬಯಾನ್ ಫೋರ್ಟ್", "Vitamin B12 B-Complex", "B-Complex", "Tablet", "Procter & Gamble", "Supplements", 0, 42.00, 110, 25),
+    ("Zincovit", "ಜಿಂಕೋವಿಟ್", "Multivitamin Zinc Tablet", "Multivitamin", "Tablet", "Apex Labs", "Supplements", 0, 110.00, 88, 20),
+    ("Becosules Z", "ಬಿಕೋಸುಲ್ಸ್ ಝಡ್", "Vitamin B Complex Zinc", "B-Complex + Vit C", "Capsule", "Pfizer", "Supplements", 0, 54.00, 105, 25),
+    ("Limcee", "ಲಿಮ್ಸೀ 500", "Vitamin C Chewable", "500 mg", "Tablet", "Abbott", "Supplements", 0, 24.50, 120, 25),
+    ("Glycomet-GP 1", "ಗ್ಲೈಕೋಮೆಟ್ ಜಿಪಿ 1", "Glimepiride Metformin", "500 mg / 1 mg", "Tablet", "USV", "Diabetes Care", 1, 138.00, 55, 15),
+    ("Telma 40", "ಟೆಲ್ಮಾ 40", "Telmisartan 40 Tablet", "40 mg", "Tablet", "Glenmark", "Cardiac Care", 1, 182.00, 62, 15),
+    ("Amlong 5", "ಆಮ್ಲಾಂಗ್ 5", "Amlodipine 5 Tablet", "5 mg", "Tablet", "Micro Labs", "Cardiac Care", 1, 36.00, 74, 18),
+    ("Ecosprin 75", "ಇಕೋಸ್ಪ್ರಿನ್ 75", "Aspirin Low Dose 75", "75 mg", "Tablet", "USV", "Cardiac Care", 1, 5.50, 140, 30),
+    ("Thyronorm 50", "ಥೈರೋನಾರ್ಮ್ 50", "Levothyroxine 50 mcg", "50 mcg", "Tablet", "Abbott", "Thyroid Care", 1, 195.00, 46, 12),
+    ("Meftal-Spas", "ಮೆಫ್ಟಾಲ್ ಸ್ಪಾಸ್", "Mefenamic Acid Dicyclomine", "250 mg / 10 mg", "Tablet", "Blue Cross", "Pain Relief", 0, 56.00, 60, 15),
+    ("Combiflam", "ಕಾಂಬಿಫ್ಲಾಮ್", "Pain Relief Strip", "400 mg / 325 mg", "Tablet", "Sanofi", "Pain Relief", 0, 46.00, 95, 20),
+    ("Saridon", "ಸಾರಿಡಾನ್", "Headache Relief Tablet", "250 mg / 150 mg", "Tablet", "Bayer", "Pain Relief", 0, 43.00, 80, 20),
+    ("Sinarest New", "ಸಿನಾರೆಸ್ಟ್ ನ್ಯೂ", "Cold & Nasal Relief", "500 mg / 10 mg", "Tablet", "Centaur", "Cough & Cold", 0, 118.00, 68, 15),
+    ("Cheston Cold", "ಚೆಸ್ಟನ್ ಕೋಲ್ಡ್", "Cold Relief Tablet", "5 mg / 10 mg", "Tablet", "Cipla", "Cough & Cold", 0, 52.00, 72, 15),
+    ("Digene Gel Mint", "ಡೈಜೀನ್ ಜೆಲ್", "Antacid Mint Bottle", "200 ml", "Syrup", "Abbott", "Gastrointestinal", 0, 148.00, 34, 10),
+    ("Volini Pain Relief Spray", "ವೋಲಿನಿ ಸ್ಪ್ರೇ", "Muscle Pain Relief Spray", "60 g", "Inhaler", "Sun Pharma", "Pain Relief", 0, 210.00, 28, 8),
+    ("Betadine Antiseptic Ointment", "ಬೆಟಾಡಿನ್ ಆಯಿಂಟ್ಮೆಂಟ್", "Povidone Iodine Ointment", "15 g", "Ointment", "Win-Medicare", "First Aid", 0, 115.00, 40, 10),
+]
+
+
+def ensure_expanded_demo_medicines(db_path: Optional[str | Path] = None) -> None:
+    """Idempotently seed 28 real medicines with realistic price per pack into demo stores."""
+    exp_date = (date.today() + timedelta(days=360)).strftime("%Y-%m-%d")
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with transaction(db_path) as conn:
+        ph_rows = conn.execute(
+            "SELECT pharmacy_id FROM Pharmacies WHERE is_demo_data = 1 AND status = 'Approved' ORDER BY pharmacy_id"
+        ).fetchall()
+        if not ph_rows:
+            return
+
+        for idx, item in enumerate(REAL_DEMO_MEDICINES, start=1):
+            name, kn, aliases, strength, form, mfg, cat, rx, price, qty, min_stk = item
+            med = conn.execute(
+                "SELECT medicine_id FROM Medicines WHERE lower(name) = lower(?) AND lower(strength) = lower(?) AND lower(dosage_form) = lower(?)",
+                (name, strength, form),
+            ).fetchone()
+            if med is None:
+                cur = conn.execute(
+                    """
+                    INSERT INTO Medicines (name, kannada_name, aliases, strength, dosage_form, manufacturer, category, description, requires_prescription, is_demo_data)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                    """,
+                    (name, kn, aliases, strength, form, mfg, cat, f"{cat} pack ({strength} {form}) by {mfg}", rx),
+                )
+                med_id = int(cur.lastrowid)
+            else:
+                med_id = int(med["medicine_id"])
+
+            buy_price = round(float(price) * 0.76, 2)
+            for p_offset, ph in enumerate(ph_rows):
+                pid = int(ph["pharmacy_id"])
+                inv_exists = conn.execute(
+                    "SELECT inventory_id, price FROM Inventory WHERE pharmacy_id = ? AND medicine_id = ? LIMIT 1",
+                    (pid, med_id),
+                ).fetchone()
+                if inv_exists is None:
+                    adj_price = round(float(price) + (p_offset * 1.0 if p_offset % 2 == 1 else 0.0), 2)
+                    adj_qty = max(min_stk + 5, int(qty) - p_offset * 4)
+                    conn.execute(
+                        """
+                        INSERT INTO Inventory (
+                            pharmacy_id, medicine_id, batch_number, expiry_date,
+                            quantity, purchase_price, price, min_stock_level, is_demo_data, updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                        """,
+                        (pid, med_id, f"DM{pid:02d}-R{idx:02d}", exp_date, adj_qty, buy_price, adj_price, min_stk, now_str),
+                    )
+                elif float(inv_exists["price"] or 0.0) <= 0.0:
+                    conn.execute(
+                        "UPDATE Inventory SET price = ?, purchase_price = ? WHERE inventory_id = ?",
+                        (price, buy_price, inv_exists["inventory_id"]),
+                    )
 
 
 def ensure_pharmacy_ops_seed(db_path: Optional[str | Path] = None) -> None:
@@ -192,14 +252,26 @@ def ensure_pharmacy_ops_seed(db_path: Optional[str | Path] = None) -> None:
                     ),
                 )
 
-        # Backfill purchase_price and description defaults on demo records
-        conn.execute("UPDATE Inventory SET purchase_price = ROUND(price * 0.76, 2) WHERE purchase_price = 0;")
-        conn.execute(
-            "UPDATE Medicines SET description = category || ' formulation (' || strength || ' ' || dosage_form || ') by ' || COALESCE(NULLIF(manufacturer, ''), 'Standard Pharma') WHERE description = '';"
-        )
-        conn.execute(
-            "UPDATE Sales SET invoice_number = 'INV-' || REPLACE(sale_date, '-', '') || '-' || PRINTF('%04d', sale_id), net_amount = total_amount WHERE invoice_number = '';"
-        )
+        # Backfill purchase_price and description defaults on demo records cleanly in Python (MySQL + SQLite portable)
+        conn.execute("UPDATE Inventory SET purchase_price = ROUND(price * 0.76, 2) WHERE purchase_price = 0")
+        meds_blank = conn.execute(
+            "SELECT medicine_id, category, strength, dosage_form, manufacturer FROM Medicines WHERE description = '' OR description IS NULL"
+        ).fetchall()
+        for mb in meds_blank:
+            mfg_txt = (mb["manufacturer"] or "").strip() or "Standard Pharma"
+            desc_txt = f"{mb['category']} formulation ({mb['strength']} {mb['dosage_form']}) by {mfg_txt}"
+            conn.execute("UPDATE Medicines SET description = ? WHERE medicine_id = ?", (desc_txt, mb["medicine_id"]))
+
+        sales_blank = conn.execute(
+            "SELECT sale_id, sale_date, total_amount FROM Sales WHERE invoice_number = '' OR invoice_number IS NULL"
+        ).fetchall()
+        for sb in sales_blank:
+            day_str = str(sb["sale_date"] or "").replace("-", "")
+            inv_no = f"INV-{day_str}-{int(sb['sale_id']):04d}"
+            conn.execute(
+                "UPDATE Sales SET invoice_number = ?, net_amount = ? WHERE sale_id = ?",
+                (inv_no, sb["total_amount"], sb["sale_id"]),
+            )
 
         # Ensure initial demo Suppliers for pharmacies without suppliers
         ph_rows = conn.execute("SELECT pharmacy_id, name FROM Pharmacies WHERE is_demo_data = 1").fetchall()
@@ -223,6 +295,8 @@ def ensure_pharmacy_ops_seed(db_path: Optional[str | Path] = None) -> None:
                         "Sultanpet Main Road, Bengaluru 560053",
                     ),
                 )
+
+    ensure_expanded_demo_medicines(db_path=db_path)
 
 
 def seed_demo_data(db_path: Optional[str | Path] = None) -> None:
@@ -360,12 +434,13 @@ def seed_demo_data(db_path: Optional[str | Path] = None) -> None:
         ]
         pharmacy_ids = []
         for row in pharmacies_seed:
+            pin_tok = next((tok for tok in reversed(str(row[2]).split()) if len(tok) == 6 and tok.isdigit()), "560001")
             cur = conn.execute(
                 """
-                INSERT INTO Pharmacies (owner_id, name, address, city, contact_number, latitude, longitude, status, is_demo_data, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                INSERT INTO Pharmacies (owner_id, name, address, city, pincode, contact_number, latitude, longitude, status, is_demo_data, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                 """,
-                (*row, row[8]),
+                (row[0], row[1], row[2], row[3], pin_tok, row[4], row[5], row[6], row[7], row[8], row[8]),
             )
             pharmacy_ids.append(cur.lastrowid)
 

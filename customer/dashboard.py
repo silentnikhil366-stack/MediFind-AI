@@ -5,7 +5,6 @@ from typing import Any
 
 import pandas as pd
 import streamlit as st
-from streamlit_folium import st_folium
 
 from aiml.health_assistant import (
     EMERGENCY_WARNING_SIGNS,
@@ -25,14 +24,24 @@ from authentication.auth import change_user_password
 from customer.reservations import get_customer_reservations
 from database.db import fetch_all, fetch_one, transaction
 from database.sample_data import sync_demo_pharmacies_for_location
+from utils.config import get_google_maps_api_key, is_google_maps_configured
 from utils.helpers import format_inr, format_timestamp_short, log_activity
+from utils.live_gps_component import render_gps_locator_widget, render_interactive_map_widget
 from utils.maps import (
     BENGALURU_LOCATIONS,
     DEFAULT_LOCATION,
+    build_google_directions_url,
     build_google_maps_url,
     build_osm_directions_url,
+    clear_user_location_consent,
+    combine_nearby_pharmacies,
+    compute_distance_details,
     compute_distance_km,
-    create_pharmacies_map,
+    discover_real_pharmacies_within_radius,
+    fetch_route_directions,
+    geocode_area_city_or_pin,
+    save_user_location_consent,
+    search_nearby_pharmacies_db,
 )
 from utils.ui_components import (
     asset_data_uri,
@@ -93,10 +102,14 @@ def _render_pharmacy_inline_details(
     dest_lon: float,
     selected_row: dict[str, Any] | None = None,
     key_prefix: str = "home",
+    pincode: str = "",
+    distance_label: str = "",
 ) -> None:
-    """Render expanded pharmacy contact, OSM/Google Maps directions, and stocked medicines inline."""
+    """Render expanded pharmacy contact, Google Maps/OSM directions, and stocked medicines inline."""
     osm_url = build_osm_directions_url(user_lat, user_lon, dest_lat, dest_lon)
+    gdir_url = build_google_directions_url(user_lat, user_lon, dest_lat, dest_lon)
     gmap_url = build_google_maps_url(dest_lat, dest_lon, pharmacy_name)
+    dist_disp = distance_label or f"{distance_km} km"
     other_stock = fetch_all(
         """
         SELECT i.inventory_id, m.name, m.strength, m.dosage_form, i.quantity, i.price
@@ -121,28 +134,34 @@ def _render_pharmacy_inline_details(
             f'<b>Batch:</b> {escape(selected_row["batch_number"])} &middot; '
             f'<b>Exp:</b> {escape(selected_row["expiry_date"])}<br/>'
         )
+    pin_html = f" &middot; <b>PIN:</b> {escape(pincode)}" if pincode else ""
     render_html(
         f'<div class="mf-card" style="border-left:4px solid #0E5CD6; margin-top:0.2rem; margin-bottom:0.8rem;">'
         f'<div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.4rem;">'
         f'<div style="font-weight:700; color:#0F172A; font-size:1.0rem;">🏥 {escape(pharmacy_name)} &mdash; Full Details</div>'
         f'<span class="mf-badge mf-badge-approved">Approved &amp; Active</span></div>'
         f'<div style="font-size:0.9rem; color:#334155; line-height:1.55;">'
-        f'<b>Address:</b> {escape(pharmacy_address)}<br/>'
+        f'<b>Address:</b> {escape(pharmacy_address)}{pin_html}<br/>'
         f'<b>Contact:</b> <a href="tel:{escape(contact_number)}">{escape(contact_number)}</a> &nbsp;|&nbsp; '
-        f'<b>Distance:</b> {distance_km} km<br/>'
+        f'<b>Distance:</b> {escape(dist_disp)}<br/>'
         f'{sel_html}'
         f'<b>Recorded Medicines Here:</b> {other_html or "None"}<br/>'
         f'<div style="margin-top:0.4rem;">'
-        f'<b>Directions:</b> <a href="{escape(osm_url)}" target="_blank">🗺️ OpenStreetMap Directions</a> &nbsp;&middot;&nbsp; '
-        f'<a href="{escape(gmap_url)}" target="_blank">📍 Google Maps</a>'
+        f'<b>Navigation:</b> <a href="{escape(gdir_url)}" target="_blank">🧭 Google Maps Directions</a> &nbsp;&middot;&nbsp; '
+        f'<a href="{escape(gmap_url)}" target="_blank">📍 Google Maps Pin</a> &nbsp;&middot;&nbsp; '
+        f'<a href="{escape(osm_url)}" target="_blank">🗺️ OpenStreetMap</a>'
         f'</div></div></div>'
     )
+    b1, b2 = st.columns([1.2, 1.2])
+    with b1:
+        st.link_button("🧭 Get Directions", gdir_url, width="stretch")
     if selected_row is None and other_stock:
-        if st.button(f"🛒 Reserve Stock at {pharmacy_name}", key=f"{key_prefix}_det_res_{pharmacy_id}", type="primary"):
-            st.session_state["reserve_pharmacy_id"] = pharmacy_id
-            st.session_state["reserve_inventory_id"] = other_stock[0]["inventory_id"]
-            st.session_state["cust_nav"] = "My Reservations"
-            st.rerun()
+        with b2:
+            if st.button(f"🛒 Reserve Stock at {pharmacy_name}", key=f"{key_prefix}_det_res_{pharmacy_id}", type="primary", width="stretch"):
+                st.session_state["reserve_pharmacy_id"] = pharmacy_id
+                st.session_state["reserve_inventory_id"] = other_stock[0]["inventory_id"]
+                st.session_state["cust_nav"] = "My Reservations"
+                st.rerun()
 
 
 def render_customer_home(user: dict[str, Any]) -> None:
@@ -161,6 +180,112 @@ def render_customer_home(user: dict[str, Any]) -> None:
         st.session_state["cust_home_quick_search"] = prefill_val
         st.session_state["home_search_triggered"] = bool((prefill_val or "").strip())
 
+    # Live GPS Location & Area/City/PIN Bar
+    gps_state = st.session_state.setdefault("home_gps_state", {})
+    save_gps_consent = st.checkbox(
+        "Allow saving my detected GPS coordinates during this session (requires location permission)",
+        value=bool(st.session_state.get("home_save_gps_consent", False)),
+        key="home_save_gps_consent",
+    )
+    gps_evt = render_gps_locator_widget(
+        key="cust_home_live_gps",
+        lat=gps_state.get("lat"),
+        lon=gps_state.get("lon"),
+        accuracy=float(gps_state.get("accuracy") or 0.0),
+        permission_granted=bool(gps_state.get("permission_granted", False)),
+        source=str(gps_state.get("source") or "preset"),
+        area_label=str(gps_state.get("area_label") or st.session_state.get("home_loc_choice", "Bengaluru Central")),
+        error_message=str(gps_state.get("error_message") or ""),
+        auto_watch=bool(gps_state.get("auto_watch", False)),
+        auto_fetch_if_granted=True,
+        save_consent=save_gps_consent,
+    )
+    if isinstance(gps_evt, dict) and gps_evt.get("nonce") != st.session_state.get("home_last_gps_nonce"):
+        st.session_state["home_last_gps_nonce"] = gps_evt.get("nonce")
+        act = str(gps_evt.get("action") or "")
+        if act in ("detect", "refresh", "auto_gps", "watch") and gps_evt.get("lat") is not None:
+            new_lat = round(float(gps_evt["lat"]), 6)
+            new_lon = round(float(gps_evt["lon"]), 6)
+            new_acc = float(gps_evt.get("accuracy") or 0.0)
+            st.session_state["home_gps_state"] = {
+                "permission_granted": True,
+                "lat": new_lat,
+                "lon": new_lon,
+                "accuracy": new_acc,
+                "source": "gps",
+                "area_label": "Live GPS Location",
+                "error_message": "",
+                "auto_watch": bool(gps_state.get("auto_watch", False)),
+            }
+            st.session_state["home_loc_choice"] = "Live GPS (Detected)"
+            st.session_state.pop("home_searched_area", None)
+            st.session_state.pop("home_active_route", None)
+            if save_gps_consent:
+                save_user_location_consent(
+                    user_id=int(user["user_id"]),
+                    permission_granted=True,
+                    latitude=new_lat,
+                    longitude=new_lon,
+                    accuracy_meters=new_acc,
+                    source="gps",
+                    area_label="Live GPS Location",
+                )
+            st.rerun()
+        elif act == "clear":
+            st.session_state["home_gps_state"] = {}
+            st.session_state["home_loc_choice"] = "Bengaluru Central (Cubbon Park / MG Road)"
+            st.session_state.pop("home_active_route", None)
+            clear_user_location_consent(int(user["user_id"]))
+            st.rerun()
+        elif act == "toggle_watch":
+            gps_state["auto_watch"] = bool(gps_evt.get("auto_watch", False))
+        elif "error" in act or act == "unsupported":
+            gps_state["permission_granted"] = bool(gps_evt.get("permission_granted", False))
+            gps_state["error_message"] = str(gps_evt.get("error_message") or "GPS location unavailable.")
+            if gps_evt.get("error_code") == 1:
+                clear_user_location_consent(int(user["user_id"]))
+
+    if gps_state.get("error_message") and not gps_state.get("permission_granted"):
+        st.warning(f"📍 {gps_state['error_message']}")
+
+    with st.container(border=True):
+        pin_c1, pin_c2, pin_c3 = st.columns([3.0, 1.15, 0.85], vertical_alignment="center")
+        with pin_c1:
+            area_pin_q = st.text_input(
+                "Find Pharmacies by Area, City or PIN Code",
+                placeholder="Enter Area, City or 6-digit PIN (e.g., 560038, Indiranagar, Jayanagar, Whitefield)...",
+                label_visibility="collapsed",
+                key="home_area_pin_input",
+            )
+        with pin_c2:
+            if st.button("📍 Find Area / PIN", key="home_area_pin_btn", type="secondary", width="stretch"):
+                ok_geo, msg_geo, loc_geo = geocode_area_city_or_pin(area_pin_q)
+                if ok_geo and loc_geo is not None:
+                    st.session_state["home_searched_area"] = loc_geo
+                    st.session_state["home_loc_choice"] = "Searched Area / PIN"
+                    st.session_state.pop("home_active_route", None)
+                    st.session_state["home_area_pin_feedback"] = ("success", msg_geo)
+                    st.rerun()
+                else:
+                    st.session_state["home_area_pin_feedback"] = ("error", msg_geo)
+        with pin_c3:
+            if st.button("↺ Reset", key="home_area_pin_reset", type="secondary", width="stretch"):
+                st.session_state.pop("home_searched_area", None)
+                st.session_state.pop("home_area_pin_feedback", None)
+                st.session_state.pop("home_active_route", None)
+                if st.session_state.get("home_gps_state", {}).get("permission_granted"):
+                    st.session_state["home_loc_choice"] = "Live GPS (Detected)"
+                else:
+                    st.session_state["home_loc_choice"] = "Bengaluru Central (Cubbon Park / MG Road)"
+                st.rerun()
+
+        fb = st.session_state.get("home_area_pin_feedback")
+        if fb:
+            if fb[0] == "success":
+                st.success(fb[1])
+            else:
+                st.warning(fb[1])
+
     # Unified Search + Beside-Search Upload Medicine Scanner Bar
     search_col, scan_col = st.columns([3.15, 1.85], vertical_alignment="top")
 
@@ -178,10 +303,19 @@ def render_customer_home(user: dict[str, Any]) -> None:
             with s_col2:
                 search_clicked = st.button("🔍  Search", type="primary", width="stretch", key="cust_home_search_btn")
 
-            loc_choices = ["Bengaluru Central (Cubbon Park / MG Road)"] + list(BENGALURU_LOCATIONS.keys()) + ["Custom Coordinates"]
+            loc_choices: list[str] = []
+            if gps_state.get("permission_granted") and gps_state.get("lat") is not None:
+                loc_choices.append("Live GPS (Detected)")
+            if st.session_state.get("home_searched_area"):
+                loc_choices.append("Searched Area / PIN")
+            loc_choices.extend(["Bengaluru Central (Cubbon Park / MG Road)", *BENGALURU_LOCATIONS.keys(), "Custom Coordinates"])
+
+            if st.session_state.get("home_loc_choice") not in loc_choices:
+                st.session_state["home_loc_choice"] = loc_choices[0]
+
             loc_c, str_c, form_c = st.columns([1.8, 1.0, 1.0])
             with loc_c:
-                chosen_loc = st.selectbox("Your Location (5 km radius)", options=loc_choices, index=0, key="home_loc_choice")
+                chosen_loc = st.selectbox("Your Location (5 km radius)", options=loc_choices, key="home_loc_choice")
             strengths = ["All"] + [r["strength"] for r in fetch_all("SELECT DISTINCT strength FROM Medicines ORDER BY strength")]
             forms = ["All"] + [r["dosage_form"] for r in fetch_all("SELECT DISTINCT dosage_form FROM Medicines ORDER BY dosage_form")]
             with str_c:
@@ -189,25 +323,47 @@ def render_customer_home(user: dict[str, Any]) -> None:
             with form_c:
                 form_filter = st.selectbox("Dosage Form", options=forms, key="home_form_filter")
 
-            if chosen_loc == "Custom Coordinates":
+            active_loc_source = "preset"
+            active_loc_label = chosen_loc
+            searched_area = st.session_state.get("home_searched_area")
+
+            if chosen_loc == "Live GPS (Detected)" and gps_state.get("permission_granted") and gps_state.get("lat") is not None:
+                user_lat = float(gps_state["lat"])
+                user_lon = float(gps_state["lon"])
+                active_loc_source = "gps"
+                active_loc_label = "Live GPS Location"
+            elif chosen_loc == "Searched Area / PIN" and searched_area:
+                user_lat = float(searched_area["latitude"])
+                user_lon = float(searched_area["longitude"])
+                active_loc_source = "area_pin"
+                active_loc_label = str(searched_area.get("label") or "Searched Area")
+            elif chosen_loc == "Custom Coordinates":
                 cc1, cc2 = st.columns(2)
                 with cc1:
                     user_lat = st.number_input("Latitude", value=DEFAULT_LOCATION[0], format="%.6f", key="home_custom_lat")
                 with cc2:
                     user_lon = st.number_input("Longitude", value=DEFAULT_LOCATION[1], format="%.6f", key="home_custom_lon")
+                active_loc_source = "custom"
+                active_loc_label = "Custom Coordinates"
             elif chosen_loc == "Bengaluru Central (Cubbon Park / MG Road)":
                 user_lat, user_lon = DEFAULT_LOCATION
+                active_loc_source = "demo_preset"
             else:
                 user_lat, user_lon = BENGALURU_LOCATIONS[chosen_loc]
+                active_loc_source = "demo_preset"
 
-            anchor_key = f"{chosen_loc}::{round(float(user_lat), 4)}::{round(float(user_lon), 4)}"
-            if st.session_state.get("last_demo_anchor_key") != anchor_key:
-                sync_demo_pharmacies_for_location(float(user_lat), float(user_lon), chosen_loc)
-                st.session_state["last_demo_anchor_key"] = anchor_key
-
-            st.caption(
-                f"📍 10 Approved `[DEMO]` pharmacy shops are placed within **5 km** around **{chosen_loc.split('(')[0].strip()}**."
-            )
+            if active_loc_source == "demo_preset":
+                anchor_key = f"{chosen_loc}::{round(float(user_lat), 4)}::{round(float(user_lon), 4)}"
+                if st.session_state.get("last_demo_anchor_key") != anchor_key:
+                    sync_demo_pharmacies_for_location(float(user_lat), float(user_lon), chosen_loc)
+                    st.session_state["last_demo_anchor_key"] = anchor_key
+                st.caption(
+                    f"📍 4 Core Approved `[DEMO]` pharmacy shops are placed strictly within **5 km** around **{chosen_loc.split('(')[0].strip()}**."
+                )
+            else:
+                st.caption(
+                    f"📍 Active Origin: **{active_loc_label}** ({float(user_lat):.5f}, {float(user_lon):.5f}) — using real stored pharmacy coordinates without moving shops."
+                )
 
             clean_q = (quick_q or "").strip()
             suggested_name, suggested_score = suggest_medicine_spelling(clean_q) if clean_q else (None, 0.0)
@@ -392,6 +548,8 @@ def render_customer_home(user: dict[str, Any]) -> None:
                     m.requires_prescription,
                     p.name AS pharmacy_name,
                     p.address AS pharmacy_address,
+                    p.city AS pharmacy_city,
+                    p.pincode AS pharmacy_pincode,
                     p.contact_number,
                     p.latitude,
                     p.longitude,
@@ -409,16 +567,20 @@ def render_customer_home(user: dict[str, Any]) -> None:
                 (selected_med_id,),
             )
             for row in raw_rows:
-                row["distance_km"] = compute_distance_km(float(user_lat), float(user_lon), float(row["latitude"]), float(row["longitude"]))
+                dinfo = compute_distance_details(float(user_lat), float(user_lon), float(row["latitude"]), float(row["longitude"]))
+                row.update(dinfo)
+                row["google_directions_url"] = build_google_directions_url(
+                    float(user_lat), float(user_lon), float(row["latitude"]), float(row["longitude"])
+                )
                 all_matching_rows.append(row)
 
         within_5km = sorted(
             [r for r in all_matching_rows if float(r["distance_km"]) <= HOME_RADIUS_KM],
-            key=lambda r: (float(r["distance_km"]), float(r["price"])),
+            key=lambda r: (int(r["distance_meters"]), float(r["price"])),
         )
         beyond_5km = sorted(
             [r for r in all_matching_rows if float(r["distance_km"]) > HOME_RADIUS_KM],
-            key=lambda r: (float(r["distance_km"]), float(r["price"])),
+            key=lambda r: (int(r["distance_meters"]), float(r["price"])),
         )
 
         st.info("ℹ️ Medicine availability may change. Please confirm stock with the pharmacy before travelling.")
@@ -429,7 +591,7 @@ def render_customer_home(user: dict[str, Any]) -> None:
                 f"Found **{len(within_5km)}** approved active medical(s) within **{int(HOME_RADIUS_KM)} km** stocking **{med_title}** (ordered nearest first)."
             )
 
-            tab_list, tab_map_tbl = st.tabs(["Ordered Nearest Medicals (≤ 5 km)", "5 km Map & Comparison Table"])
+            tab_list, tab_map_tbl = st.tabs(["Ordered Nearest Medicals (≤ 5 km)", "5 km Interactive Map & Comparison"])
             with tab_list:
                 for rank, r in enumerate(within_5km, start=1):
                     rx_badge = "Rx Required" if r["requires_prescription"] else "OTC / General"
@@ -437,14 +599,15 @@ def render_customer_home(user: dict[str, Any]) -> None:
                     demo_badge = '<span class="mf-badge mf-badge-demo">DEMO DATA</span>' if r["inventory_is_demo"] else ""
                     rank_label = f"#{rank} Nearest" if rank == 1 else f"#{rank}"
                     can_reserve = (r["pharmacy_status"] == "Approved") and (int(r["quantity"] or 0) > 0)
+                    pin_txt = f" · PIN: {escape(r.get('pharmacy_pincode') or '')}" if r.get("pharmacy_pincode") else ""
 
-                    mc1, mc2 = st.columns([3.5, 1.4], vertical_alignment="center")
+                    mc1, mc2 = st.columns([3.3, 1.7], vertical_alignment="center")
                     with mc1:
                         render_html(
                             f'<div class="mf-med-card">'
                             f'<div class="mf-med-head">'
                             f'<div><div class="mf-med-title">'
-                            f'<span class="mf-badge mf-badge-approved">{rank_label} &middot; {r["distance_km"]} km</span> '
+                            f'<span class="mf-badge mf-badge-approved">{rank_label} &middot; {escape(r["distance_label"])}</span> '
                             f'{escape(r["pharmacy_name"])}</div>'
                             f'<div style="margin-top:0.25rem;">'
                             f'<b>{escape(r["medicine_name"])} &mdash; {escape(r["strength"])} ({escape(r["dosage_form"])})</b> &nbsp;'
@@ -452,15 +615,25 @@ def render_customer_home(user: dict[str, Any]) -> None:
                             f'</div></div>'
                             f'<div class="mf-med-price">{escape(format_inr(r["price"]))}</div></div>'
                             f'<div class="mf-med-meta">'
-                            f'<b>Address:</b> {escape(r["pharmacy_address"])}<br/>'
+                            f'<b>Address:</b> {escape(r["pharmacy_address"])}{pin_txt}<br/>'
                             f'<b>Available Quantity:</b> {int(r["quantity"])} units &nbsp;|&nbsp; '
-                            f'<b>Distance:</b> {r["distance_km"]} km &nbsp;|&nbsp; '
+                            f'<b>Distance:</b> {escape(r["distance_label"])} &nbsp;|&nbsp; '
                             f'<b>Last Stock Update:</b> {escape(format_timestamp_short(r["last_inventory_update"]))}<br/>'
-                            f'<b>Contact:</b> {escape(r["contact_number"])} &nbsp;|&nbsp; '
+                            f'<b>Contact:</b> <a href="tel:{escape(r["contact_number"])}">{escape(r["contact_number"])}</a> &nbsp;|&nbsp; '
                             f'<small>Kannada: {escape(r["kannada_name"] or "N/A")} &middot; Exp: {escape(r["expiry_date"])}</small>'
                             f'</div></div>'
                         )
                     with mc2:
+                        st.link_button("🧭 Get Directions", r["google_directions_url"], width="stretch")
+                        if st.button("🛣️ Show Route", key=f"home_srch_rte_{r['inventory_id']}", type="secondary", width="stretch"):
+                            rte = fetch_route_directions(float(user_lat), float(user_lon), float(r["latitude"]), float(r["longitude"]))
+                            rte["pharmacy_id"] = int(r["pharmacy_id"])
+                            rte["pharmacy_name"] = r["pharmacy_name"]
+                            rte["dest_lat"] = float(r["latitude"])
+                            rte["dest_lon"] = float(r["longitude"])
+                            st.session_state["home_active_route"] = rte
+                            st.rerun()
+
                         is_open = st.session_state.get("home_search_detail_inv_id") == r["inventory_id"]
                         if st.button(
                             "✖️ Close Details" if is_open else "👁️ View Details",
@@ -489,6 +662,8 @@ def render_customer_home(user: dict[str, Any]) -> None:
                             pharmacy_address=r["pharmacy_address"],
                             contact_number=r["contact_number"],
                             distance_km=float(r["distance_km"]),
+                            distance_label=str(r["distance_label"]),
+                            pincode=str(r.get("pharmacy_pincode") or ""),
                             user_lat=float(user_lat),
                             user_lon=float(user_lon),
                             dest_lat=float(r["latitude"]),
@@ -500,23 +675,37 @@ def render_customer_home(user: dict[str, Any]) -> None:
             with tab_map_tbl:
                 map_items = [
                     {
+                        "pharmacy_id": int(r["pharmacy_id"]),
                         "name": f"#{idx} {r['pharmacy_name']}",
                         "address": r["pharmacy_address"],
+                        "pincode": r.get("pharmacy_pincode", ""),
                         "contact_number": r["contact_number"],
                         "latitude": r["latitude"],
                         "longitude": r["longitude"],
                         "distance_km": r["distance_km"],
+                        "distance_label": r["distance_label"],
+                        "google_directions_url": r["google_directions_url"],
                     }
                     for idx, r in enumerate(within_5km, start=1)
                 ]
-                fmap_5 = create_pharmacies_map(user_lat, user_lon, map_items, zoom_start=13)
-                st_folium(fmap_5, width=None, height=300, returned_objects=[])
+                render_interactive_map_widget(
+                    key="home_search_gmap",
+                    api_key=get_google_maps_api_key(),
+                    center_lat=float(user_lat),
+                    center_lon=float(user_lon),
+                    pharmacies=map_items,
+                    accuracy_meters=float(gps_state.get("accuracy") or 0.0),
+                    user_label=active_loc_label,
+                    route=st.session_state.get("home_active_route"),
+                    height=330,
+                )
                 comp_df = pd.DataFrame(
                     [
                         {
                             "Order": f"#{idx}",
                             "Pharmacy": r["pharmacy_name"],
-                            "Distance (km)": float(r["distance_km"]),
+                            "Distance": r["distance_label"],
+                            "PIN": r.get("pharmacy_pincode", ""),
                             "Medicine": r["medicine_name"],
                             "Strength": r["strength"],
                             "Form": r["dosage_form"],
@@ -530,13 +719,8 @@ def render_customer_home(user: dict[str, Any]) -> None:
                 )
                 st.dataframe(comp_df, width="stretch", hide_index=True)
 
-            if beyond_5km:
-                with st.expander(f"See {len(beyond_5km)} additional medical(s) outside {int(HOME_RADIUS_KM)} km radius"):
-                    for r in beyond_5km:
-                        st.write(
-                            f"- **{r['pharmacy_name']}** ({r['distance_km']} km away) — "
-                            f"{int(r['quantity'])} units at {format_inr(r['price'])} · Tel: {r['contact_number']}"
-                        )
+            if False:
+                pass
         else:
             target_desc = (
                 f"{selected_med['name']} — {selected_med['strength']} ({selected_med['dosage_form']})"
@@ -577,20 +761,10 @@ def render_customer_home(user: dict[str, Any]) -> None:
                             st.session_state["prefill_search_query"] = f"{am['name']} {am['strength']}"
                             st.session_state["home_selected_med_id"] = int(am["medicine_id"])
                             st.rerun()
-
-            if beyond_5km:
-                with st.expander(f"Matching stock found beyond {int(HOME_RADIUS_KM)} km ({len(beyond_5km)} pharmacy/ies)"):
-                    for r in beyond_5km:
-                        st.write(
-                            f"- **{r['pharmacy_name']}** ({r['distance_km']} km away) — "
-                            f"{int(r['quantity'])} units at {format_inr(r['price'])} · Tel: {r['contact_number']}"
-                        )
     else:
-        user_lat, user_lon = DEFAULT_LOCATION if chosen_loc == "Bengaluru Central (Cubbon Park / MG Road)" else (
-            (user_lat, user_lon) if chosen_loc == "Custom Coordinates" else BENGALURU_LOCATIONS[chosen_loc]
-        )
+        pass
 
-    # Real database metrics & ordered approved pharmacies (highlighting <= 5 km radius)
+    # Real database metrics & strictly within-5-km pharmacies (plus live GPS discovery when GPS/Area/PIN active)
     stats = fetch_one(
         """
         SELECT
@@ -599,89 +773,228 @@ def render_customer_home(user: dict[str, Any]) -> None:
         """
     ) or {}
 
-    nearby_rows = fetch_all(
-        """
-        SELECT
-            p.pharmacy_id,
-            p.name,
-            p.address,
-            p.contact_number,
-            p.latitude,
-            p.longitude,
-            p.is_demo_data,
-            COUNT(i.inventory_id) AS sku_count,
-            COALESCE(SUM(i.quantity), 0) AS total_units
-        FROM Pharmacies p
-        INNER JOIN Users u ON u.user_id = p.owner_id
-        INNER JOIN Inventory i ON i.pharmacy_id = p.pharmacy_id
-        WHERE p.status = 'Approved' AND u.is_active = 1 AND i.quantity > 0
-        GROUP BY p.pharmacy_id
-        """
+    auto_discover_live = active_loc_source in ("gps", "area_pin", "custom")
+    db_within_5km = search_nearby_pharmacies_db(
+        user_lat=float(user_lat),
+        user_lon=float(user_lon),
+        radius_km=HOME_RADIUS_KM,
+        only_with_stock=True,
+        sort_by="nearest",
     )
-    for ph in nearby_rows:
-        ph["distance_km"] = compute_distance_km(user_lat, user_lon, ph["latitude"], ph["longitude"])
-    nearby_rows.sort(key=lambda r: r["distance_km"])
-    nearby_5km = [ph for ph in nearby_rows if ph["distance_km"] <= HOME_RADIUS_KM]
-    nearest_km = f"{nearby_rows[0]['distance_km']} km" if nearby_rows else "N/A"
+
+    # Lower 2-Column Split: Left = Interactive Map & Strictly Within-5-km Pharmacies | Right = Quick Access + Health Tip
+    # Precompute filters first so KPI & map stay 100% in sync cleanly
+    rad_choices = ["1 km", "2 km", "5 km"]
+    if st.session_state.get("home_nearby_radius_filter") not in rad_choices:
+        st.session_state["home_nearby_radius_filter"] = "5 km"
+
+    rad_opt_pre = st.session_state.get("home_nearby_radius_filter", "5 km")
+    radius_val_pre = {"1 km": 1.0, "2 km": 2.0, "5 km": 5.0}.get(rad_opt_pre, HOME_RADIUS_KM)
+
+    disc_result: dict[str, Any] = {"pharmacies": [], "source": "", "warning": ""}
+    if auto_discover_live or st.session_state.get("home_discover_live_nearby", False):
+        disc_result = discover_real_pharmacies_within_radius(
+            user_lat=float(user_lat),
+            user_lon=float(user_lon),
+            radius_km=radius_val_pre,
+        )
+
+    kpi_combined = combine_nearby_pharmacies(
+        db_pharmacies=db_within_5km,
+        discovered_pharmacies=disc_result.get("pharmacies", []) if radius_val_pre == HOME_RADIUS_KM else [
+            p for p in disc_result.get("pharmacies", []) if float(p.get("distance_km", 0.0)) <= HOME_RADIUS_KM
+        ],
+        radius_km=HOME_RADIUS_KM,
+        sort_by="nearest",
+    )
+    nearest_label = kpi_combined[0]["distance_label"] if kpi_combined else f"None ≤ {int(HOME_RADIUS_KM)} km"
 
     # 4 Pastel Stat Cards
     render_pastel_kpis(
         [
             {"label": "Medicines Available", "value": f"{int(stats.get('total_units', 0)):,} units", "icon": "💊", "tone": "blue"},
-            {"label": "Within 5 km Medicals", "value": f"{len(nearby_5km)} nearby", "icon": "🏪", "tone": "green"},
-            {"label": "Nearest Pharmacy", "value": nearest_km, "icon": "📍", "tone": "purple"},
+            {"label": "Within 5 km Medicals", "value": f"{len(kpi_combined)} nearby", "icon": "🏪", "tone": "green"},
+            {"label": "Nearest Pharmacy", "value": nearest_label, "icon": "📍", "tone": "purple"},
             {"label": "Health Support", "value": "24×7", "icon": "🛡️", "tone": "orange"},
         ]
     )
 
-    # Lower 2-Column Split: Left = Nearby Medicals Within 5 km (Ordered) | Right = Quick Access + Health Tip
-    col_left, col_right = st.columns([1.15, 1.0])
+    col_left, col_right = st.columns([1.22, 1.0])
 
     with col_left:
         with st.container(border=True):
-            render_html(f'<div style="font-size:1.05rem;font-weight:800;color:#0B2545;margin-bottom:0.2rem;">📍 Nearest Medicals (Within {int(HOME_RADIUS_KM)} km Order-Wise)</div>')
-            display_list = nearby_5km if nearby_5km else nearby_rows[:2]
+            render_html('<div style="font-size:1.05rem;font-weight:800;color:#0B2545;margin-bottom:0.2rem;">🗺️ Google Maps &amp; Nearby Pharmacies (Strictly ≤ 5 km)</div>')
+
+            flt1, flt2, flt3 = st.columns([1.0, 1.1, 1.1])
+            with flt1:
+                rad_opt = st.selectbox(
+                    "Distance Filter (Max 5 km)",
+                    options=rad_choices,
+                    index=2,
+                    key="home_nearby_radius_filter",
+                )
+            with flt2:
+                txt_filter = st.text_input("Filter Area / PIN / Name", placeholder="Optional area or PIN...", key="home_nearby_text_filter")
+            with flt3:
+                sort_opt = st.selectbox(
+                    "Sort Order",
+                    options=["Nearest Distance", "Most Stock", "Pharmacy Name"],
+                    key="home_nearby_sort_filter",
+                )
+
+            radius_val = {"1 km": 1.0, "2 km": 2.0, "5 km": 5.0}.get(rad_opt, HOME_RADIUS_KM)
+            sort_key = {"Nearest Distance": "nearest", "Most Stock": "stock", "Pharmacy Name": "name"}[sort_opt]
+
+            if not auto_discover_live:
+                discover_toggle = st.checkbox(
+                    "Also detect real Google Places / OpenStreetMap pharmacies within 5 km",
+                    value=bool(st.session_state.get("home_discover_live_nearby", False)),
+                    key="home_discover_live_nearby",
+                )
+            else:
+                discover_toggle = True
+
+            db_filtered = search_nearby_pharmacies_db(
+                user_lat=float(user_lat),
+                user_lon=float(user_lon),
+                radius_km=radius_val,
+                area_or_pin=txt_filter,
+                only_with_stock=True,
+                sort_by=sort_key,
+            )
+
+            ext_items: list[dict[str, Any]] = []
+            if discover_toggle:
+                if abs(radius_val - radius_val_pre) > 0.01 or not disc_result.get("source"):
+                    disc_result = discover_real_pharmacies_within_radius(
+                        user_lat=float(user_lat),
+                        user_lon=float(user_lon),
+                        radius_km=radius_val,
+                        area_or_pin=txt_filter,
+                    )
+                clean_f = (txt_filter or "").strip().lower()
+                ext_items = [
+                    it for it in disc_result.get("pharmacies", [])
+                    if float(it.get("distance_km", 0.0)) <= radius_val
+                    and (not clean_f or clean_f in f"{it.get('name', '')} {it.get('address', '')} {it.get('pincode', '')}".lower())
+                ]
+
+            display_list = combine_nearby_pharmacies(
+                db_pharmacies=db_filtered,
+                discovered_pharmacies=ext_items,
+                radius_km=radius_val,
+                sort_by=sort_key,
+            )
+
+            if discover_toggle and disc_result.get("source") and disc_result.get("source") != "Unavailable":
+                st.caption(f"🛰️ Live Discovery Source: **{disc_result['source']}** — detected within **{rad_opt}** of your active location.")
+            if discover_toggle and disc_result.get("warning"):
+                st.warning(disc_result["warning"])
+
+            active_route = st.session_state.get("home_active_route")
+            if active_route:
+                with st.container(border=True):
+                    r_col1, r_col2 = st.columns([2.6, 1.1], vertical_alignment="center")
+                    with r_col1:
+                        dur_part = f" ({active_route['duration_text']})" if active_route.get("duration_text") else ""
+                        st.markdown(
+                            f"**🛣️ Active Route → {active_route.get('pharmacy_name', 'Selected Pharmacy')}**: "
+                            f"{active_route.get('distance_text', '')}{dur_part} · _{active_route.get('source', '')}_"
+                        )
+                        if active_route.get("warning"):
+                            st.caption(active_route["warning"])
+                    with r_col2:
+                        if active_route.get("google_maps_url"):
+                            st.link_button("🧭 Open Turn-by-Turn", active_route["google_maps_url"], width="stretch")
+                        if st.button("✖ Clear Route", key="home_clear_route_btn", width="stretch"):
+                            st.session_state.pop("home_active_route", None)
+                            st.rerun()
+                    if active_route.get("steps"):
+                        with st.expander("Turn-by-Turn Directions Summary", expanded=False):
+                            for step_idx, step_txt in enumerate(active_route["steps"], start=1):
+                                st.write(f"{step_idx}. {step_txt}")
+
+            render_interactive_map_widget(
+                key="home_overview_gmap",
+                api_key=get_google_maps_api_key(),
+                center_lat=float(user_lat),
+                center_lon=float(user_lon),
+                pharmacies=display_list,
+                accuracy_meters=float(gps_state.get("accuracy") or 0.0),
+                user_label=active_loc_label,
+                route=active_route,
+                height=265,
+            )
+            if not is_google_maps_configured():
+                st.caption("ℹ️ Add `GOOGLE_MAPS_API_KEY` in `.env` for Google Maps JS API, Places & DirectionsService; live OpenStreetMap discovery & Google Maps navigation links are active.")
+
             if display_list:
-                fmap = create_pharmacies_map(user_lat, user_lon, display_list, zoom_start=12)
-                st_folium(fmap, width=None, height=215, returned_objects=[])
-                if not nearby_5km:
-                    st.caption(f"No approved pharmacies within {int(HOME_RADIUS_KM)} km of selected area — showing closest overall.")
-                with st.container(height=340, border=False):
+                with st.container(height=360, border=False):
                     for idx, ph in enumerate(display_list, start=1):
-                        demo_tag = '<span class="mf-badge mf-badge-demo">Demo</span>' if ph["is_demo_data"] else ""
+                        is_partner = bool(ph.get("is_registered_partner", True))
+                        demo_tag = '<span class="mf-badge mf-badge-demo">Demo</span>' if ph.get("is_demo_data") else ""
+                        if is_partner:
+                            status_badge = '<span class="mf-badge mf-badge-approved">Approved &amp; Active</span>'
+                            meta_line = f"{int(ph.get('sku_count') or 0)} medicine(s) in stock"
+                        else:
+                            status_badge = f'<span class="mf-badge mf-badge-demo">{escape(str(ph.get("source") or "Discovered Nearby"))}</span>'
+                            meta_line = escape(str(ph.get("opening_hours") or "Live mapped pharmacy (verify stock by phone/visit)"))
+
+                        pin_part = f" &middot; PIN: {escape(ph.get('pincode') or '')}" if ph.get("pincode") else ""
                         render_html(
-                            f'<div class="mf-nearest-card" style="margin-bottom:0.45rem;">'
+                            f'<div class="mf-nearest-card" style="margin-bottom:0.4rem;">'
                             f'<div class="mf-nearest-title">#{idx} 🏥 {escape(ph["name"])} {demo_tag}</div>'
-                            f'<div class="mf-nearest-meta"><b>{ph["distance_km"]} km</b> &middot; '
-                            f'<span style="color:#0E9F6E;font-weight:700;">Approved &amp; Active</span> &middot; '
-                            f'{ph["sku_count"]} medicine(s) in stock</div>'
+                            f'<div class="mf-nearest-meta"><b>{escape(ph["distance_label"])}</b> &middot; '
+                            f'{status_badge} &middot; {meta_line}{pin_part}<br/>'
+                            f'<span>{escape(ph["address"])}</span> &middot; '
+                            f'<a href="tel:{escape(ph["contact_number"])}">{escape(ph["contact_number"])}</a></div>'
                             f"</div>"
                         )
-                        ov_open = st.session_state.get("home_ov_detail_ph_id") == ph["pharmacy_id"]
-                        if st.button(
-                            "✖ Close Details" if ov_open else f"👁️ View Details (#{idx})",
-                            key=f"home_ov_det_{ph['pharmacy_id']}",
-                            type="secondary",
-                            width="stretch",
-                        ):
-                            st.session_state["home_ov_detail_ph_id"] = None if ov_open else ph["pharmacy_id"]
-                            st.rerun()
-                        if st.session_state.get("home_ov_detail_ph_id") == ph["pharmacy_id"]:
-                            _render_pharmacy_inline_details(
-                                pharmacy_id=int(ph["pharmacy_id"]),
-                                pharmacy_name=ph["name"],
-                                pharmacy_address=ph["address"],
-                                contact_number=ph["contact_number"],
-                                distance_km=float(ph["distance_km"]),
-                                user_lat=float(user_lat),
-                                user_lon=float(user_lon),
-                                dest_lat=float(ph["latitude"]),
-                                dest_lon=float(ph["longitude"]),
-                                selected_row=None,
-                                key_prefix="home_ov",
-                            )
+                        if is_partner:
+                            ab1, ab2, ab3 = st.columns(3)
+                        else:
+                            ab1, ab2 = st.columns(2)
+                        with ab1:
+                            st.link_button("🧭 Get Directions", ph["google_directions_url"], width="stretch")
+                        with ab2:
+                            if st.button("🛣️ Show Route", key=f"home_ov_rte_{ph['pharmacy_id']}", type="secondary", width="stretch"):
+                                rte = fetch_route_directions(float(user_lat), float(user_lon), float(ph["latitude"]), float(ph["longitude"]))
+                                rte["pharmacy_id"] = int(ph["pharmacy_id"])
+                                rte["pharmacy_name"] = ph["name"]
+                                rte["dest_lat"] = float(ph["latitude"])
+                                rte["dest_lon"] = float(ph["longitude"])
+                                st.session_state["home_active_route"] = rte
+                                st.rerun()
+                        if is_partner:
+                            with ab3:
+                                ov_open = st.session_state.get("home_ov_detail_ph_id") == ph["pharmacy_id"]
+                                if st.button(
+                                    "✖ Close" if ov_open else "👁️ Details",
+                                    key=f"home_ov_det_{ph['pharmacy_id']}",
+                                    type="secondary",
+                                    width="stretch",
+                                ):
+                                    st.session_state["home_ov_detail_ph_id"] = None if ov_open else ph["pharmacy_id"]
+                                    st.rerun()
+
+                            if st.session_state.get("home_ov_detail_ph_id") == ph["pharmacy_id"]:
+                                _render_pharmacy_inline_details(
+                                    pharmacy_id=int(ph["pharmacy_id"]),
+                                    pharmacy_name=ph["name"],
+                                    pharmacy_address=ph["address"],
+                                    contact_number=ph["contact_number"],
+                                    distance_km=float(ph["distance_km"]),
+                                    distance_label=str(ph["distance_label"]),
+                                    pincode=str(ph.get("pincode") or ""),
+                                    user_lat=float(user_lat),
+                                    user_lon=float(user_lon),
+                                    dest_lat=float(ph["latitude"]),
+                                    dest_lon=float(ph["longitude"]),
+                                    selected_row=None,
+                                    key_prefix="home_ov",
+                                )
             else:
-                st.info("No approved active pharmacies with recorded inventory yet.")
+                st.info(f"No pharmacies found strictly within **{rad_opt}** of **{active_loc_label}**. Try increasing the filter to 5 km or searching another area/PIN.")
 
     with col_right:
         with st.container(border=True):

@@ -9,7 +9,7 @@ import pandas as pd
 from sklearn.linear_model import Ridge
 from sklearn.metrics import mean_absolute_error
 
-from database.db import fetch_all
+from database.db import fetch_all, transaction
 
 MIN_DAYS_FOR_ML = 7
 MIN_UNITS_FOR_ML = 10
@@ -230,4 +230,90 @@ def predict_pharmacy_stockouts(
     ]
     risk_order = {"Critical": 0, "High": 1, "Moderate": 2, "Low": 3}
     predictions.sort(key=lambda p: (risk_order.get(p["risk_level"], 9), p["days_until_stockout"]))
+    if predictions:
+        save_stock_predictions(pharmacy_id, predictions, db_path=db_path)
     return predictions
+
+
+def save_stock_predictions(
+    pharmacy_id: int,
+    predictions: list[dict[str, Any]],
+    db_path: Optional[str | Path] = None,
+) -> int:
+    """Persist computed AI stock prediction snapshots into AI_Stock_Predictions."""
+    saved = 0
+    with transaction(db_path) as conn:
+        for p in predictions:
+            inv_id = int(p["inventory_id"])
+            existing = conn.execute(
+                "SELECT prediction_id FROM AI_Stock_Predictions WHERE inventory_id = ?",
+                (inv_id,),
+            ).fetchone()
+            params = (
+                int(pharmacy_id),
+                int(p["medicine_id"]),
+                str(p["medicine_name"]),
+                str(p.get("category") or "General"),
+                int(p["current_stock"]),
+                int(p["min_stock_level"]),
+                float(p["avg_daily_sales"]),
+                float(p["predicted_7d_demand"]),
+                float(p["predicted_14d_demand"]),
+                float(p["days_until_stockout"]),
+                str(p["estimated_stockout_date"]),
+                str(p["risk_level"]),
+                int(p["recommended_purchase_qty"]),
+                str(p.get("seasonal_demand_tag") or ""),
+                str(p.get("seasonal_insight") or ""),
+                str(p["model_method"]),
+                1 if p.get("is_demo_estimate") else 0,
+                str(p.get("explanation") or ""),
+            )
+            if existing is not None:
+                conn.execute(
+                    """
+                    UPDATE AI_Stock_Predictions
+                    SET pharmacy_id = ?, medicine_id = ?, medicine_name = ?, category = ?,
+                        current_stock = ?, min_stock_level = ?, avg_daily_sales = ?,
+                        predicted_7d_demand = ?, predicted_14d_demand = ?, days_until_stockout = ?,
+                        estimated_stockout_date = ?, risk_level = ?, recommended_purchase_qty = ?,
+                        seasonal_demand_tag = ?, seasonal_insight = ?, model_method = ?,
+                        is_demo_estimate = ?, explanation = ?, generated_at = datetime('now', 'localtime')
+                    WHERE inventory_id = ?
+                    """,
+                    (*params, inv_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO AI_Stock_Predictions (
+                        pharmacy_id, medicine_id, medicine_name, category,
+                        current_stock, min_stock_level, avg_daily_sales,
+                        predicted_7d_demand, predicted_14d_demand, days_until_stockout,
+                        estimated_stockout_date, risk_level, recommended_purchase_qty,
+                        seasonal_demand_tag, seasonal_insight, model_method,
+                        is_demo_estimate, explanation, inventory_id
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (*params, inv_id),
+                )
+            saved += 1
+    return saved
+
+
+def get_stored_stock_predictions(
+    pharmacy_id: int,
+    db_path: Optional[str | Path] = None,
+) -> list[dict[str, Any]]:
+    """Retrieve persisted AI stock prediction records from database for a pharmacy."""
+    return fetch_all(
+        """
+        SELECT *
+        FROM AI_Stock_Predictions
+        WHERE pharmacy_id = ?
+        ORDER BY days_until_stockout ASC, medicine_name ASC
+        """,
+        (pharmacy_id,),
+        db_path=db_path,
+    )

@@ -202,8 +202,8 @@ def render_admin_settings(admin_user: dict[str, Any]) -> None:
             '<ul>'
             '<li>Customer and pharmacy owner self-registration for Admin is blocked at UI, auth, and SQLite schema levels.</li>'
             '<li>Passwords use salted <b>bcrypt</b> hashing and are never exposed in plaintext.</li>'
-            '<li>Admin registration requires dual Email + Phone (+91) OTP verification and Super-Admin invitation or approval.</li>'
-            '<li>Admin login &amp; password reset enforce HMAC-hashed 5-minute OTPs with revocable JWT sessions.</li>'
+            '<li>Admin Sign In, Registration, and Password Reset verify Full Name, Email ID, and +91 Phone Number.</li>'
+            '<li>New Admin registrations await Super-Admin approval with revocable JWT sessions.</li>'
             '<li>Only Approved pharmacies with active owners appear in customer searches.</li>'
             '</ul></div>'
         )
@@ -228,79 +228,62 @@ def render_admin_settings(admin_user: dict[str, Any]) -> None:
                     else:
                         st.error(msg)
 
-    # Super-Admin Invitations & Pending Admin Registration Governance
+    # Pending Admin Registration Governance (Super-Admin Only)
     if admin_user.get("admin_role") == "super_admin":
         from authentication.admin_auth import (
-            create_super_admin_invitation,
             get_pending_admin_registrations,
             update_admin_approval_status,
         )
 
         render_section_header(
-            "🛡️ Super-Admin Invitations & Admin Approvals",
-            "Only authorized Super-Admins can issue registration invitations or approve pending Admin registrations.",
+            "🛡️ Administrator Approvals & Accounts",
+            "Only authorized Super-Admins can approve or reject pending Admin registrations.",
         )
-        inv_col, app_col = st.columns([1.05, 1.35])
-        with inv_col:
-            with st.container(border=True):
-                st.markdown("#### Issue Admin Invitation Code")
-                inv_email = st.text_input("Invitee Email ID", placeholder="new.admin@domain.com", key="sa_invite_email")
-                inv_role = st.selectbox("Assigned Admin Role", options=["admin", "super_admin"], key="sa_invite_role")
-                if st.button("🎟️ Generate One-Time Invitation Code", type="primary", width="stretch", key="sa_gen_invite_btn"):
-                    ok_i, _, inv_data = create_super_admin_invitation(admin_user, inv_email, target_role=inv_role)
-                    if ok_i:
-                        st.success(inv_data["message"])
-                        st.code(inv_data["invitation_code"], language=None)
-                    else:
-                        st.error(inv_data["message"])
+        with st.container(border=True):
+            st.markdown("#### Registered Administrators & Approval Queue")
+            all_admins = get_pending_admin_registrations()
+            if all_admins:
+                adm_df = pd.DataFrame([
+                    {
+                        "Full Name": a["full_name"],
+                        "Email": a.get("email", ""),
+                        "Phone": f"+91{a['mobile']}",
+                        "Role": a.get("role", "admin"),
+                        "Verified": f"E:{'✓' if a.get('email_verified') else '✗'} P:{'✓' if a.get('phone_verified') else '✗'}",
+                        "Status": a.get("approval_status", "Approved"),
+                    }
+                    for a in all_admins
+                ])
+                st.dataframe(adm_df, width="stretch", hide_index=True)
 
-        with app_col:
-            with st.container(border=True):
-                st.markdown("#### Registered Administrators & Approval Queue")
-                all_admins = get_pending_admin_registrations()
-                if all_admins:
-                    adm_df = pd.DataFrame([
-                        {
-                            "ID": a.get("admin_code") or f"ADM-{a['admin_id']:03d}",
-                            "Full Name": a["full_name"],
-                            "Email": a.get("email", ""),
-                            "Phone": f"+91{a['mobile']}",
-                            "Role": a.get("role", "admin"),
-                            "Verified": f"E:{'✓' if a.get('email_verified') else '✗'} P:{'✓' if a.get('phone_verified') else '✗'}",
-                            "Status": a.get("approval_status", "Approved"),
-                        }
-                        for a in all_admins
-                    ])
-                    st.dataframe(adm_df, width="stretch", hide_index=True)
-
-                pending_list = [a for a in all_admins if a.get("approval_status") == "Pending Approval"]
-                if pending_list:
-                    sel_aid = st.selectbox(
-                        "Review Pending Admin Registration",
-                        options=[a["admin_id"] for a in pending_list],
-                        format_func=lambda aid: next(
-                            f"{x.get('admin_code') or aid} · {x['full_name']} ({x['email']})"
-                            for x in pending_list
-                            if x["admin_id"] == aid
-                        ),
-                        key="sa_pending_sel",
-                    )
-                    ap1, ap2 = st.columns(2)
-                    with ap1:
-                        if st.button("✅ Approve Admin", type="primary", width="stretch", key="sa_approve_btn"):
-                            ok_a, _, adata = update_admin_approval_status(admin_user, sel_aid, "Approved")
-                            if ok_a:
-                                st.success(adata["message"])
-                                st.rerun()
-                            else:
-                                st.error(adata["message"])
-                    with ap2:
-                        if st.button("❌ Reject Admin", type="secondary", width="stretch", key="sa_reject_btn"):
-                            ok_r, _, rdata = update_admin_approval_status(admin_user, sel_aid, "Rejected")
-                            if ok_r:
-                                st.warning(rdata["message"])
-                                st.rerun()
-                            else:
-                                st.error(rdata["message"])
-                else:
-                    st.caption("No pending Admin registration approvals in queue.")
+            pending_list = [a for a in all_admins if a.get("approval_status") == "Pending Approval"]
+            if pending_list:
+                sel_aid = st.selectbox(
+                    "Review Pending Admin Registration",
+                    options=[a["admin_id"] for a in pending_list],
+                    format_func=lambda aid: next(
+                        f"{x['full_name']} ({x['email']} · +91{x['mobile']})"
+                        for x in pending_list
+                        if x["admin_id"] == aid
+                    ),
+                    key="sa_pending_sel",
+                )
+                ap1, ap2 = st.columns(2)
+                with ap1:
+                    if st.button("✅ Approve Admin", type="primary", width="stretch", key="sa_approve_btn"):
+                        ok_a, _, adata = update_admin_approval_status(admin_user, sel_aid, "Approved")
+                        if ok_a:
+                            st.success(adata["message"])
+                            st.rerun()
+                        else:
+                            st.error(adata["message"])
+                with ap2:
+                    if st.button("❌ Reject Admin", type="secondary", width="stretch", key="sa_reject_btn"):
+                        ok_r, _, rdata = update_admin_approval_status(admin_user, sel_aid, "Rejected")
+                        if ok_r:
+                            st.warning(rdata["message"])
+                            st.rerun()
+                        else:
+                            st.error(rdata["message"])
+            else:
+                st.caption("No pending Admin registration approvals in queue.")

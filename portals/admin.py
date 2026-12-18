@@ -1,7 +1,6 @@
-"""Dedicated Admin Portal (/admin) with Admin Registration, Admin Sign In, Forgot Password & JWT Governance."""
+"""Dedicated Admin Portal (/admin) with Name, Email, +91 Phone Authentication, Registration & JWT Governance."""
 
 import streamlit as st
-import streamlit.components.v1 as components
 
 from admin.activity_logs import render_activity_logs
 from admin.analytics import render_admin_analytics
@@ -12,7 +11,6 @@ from admin.pharmacies import render_pharmacy_management
 from admin.reservations import render_admin_reservations
 from authentication.admin_client import admin_api_request
 from authentication.auth import refresh_session_user
-from authentication.otp_service import get_otp_provider_status
 from authentication.security import check_role_access
 from database.db import fetch_one
 from portals.shared import (
@@ -35,27 +33,6 @@ from utils.ui_components import (
     svg_img_tag,
 )
 from utils.validators import evaluate_admin_password_strength
-
-
-def _render_otp_countdown_widget(expires_epoch: int, resend_after_epoch: int, widget_uid: str = "otp") -> None:
-    """Render live ticking 5-min OTP expiration and 30-sec Resend cooldown timer."""
-    html_code = (
-        f'<div style="font-family:Inter,Arial,sans-serif;display:flex;justify-content:space-between;'
-        f'align-items:center;padding:8px 12px;border-radius:10px;background:#F0F9FF;'
-        f'border:1px solid #BAE6FD;color:#0F172A;font-size:12.5px;font-weight:600;">'
-        f'<span>⏳ Expires In: <strong id="exp-{widget_uid}" style="color:#0E5CD6;">--:--</strong></span>'
-        f'<span>🔄 Resend Cooldown: <strong id="rsd-{widget_uid}" style="color:#0D9488;">Ready</strong></span>'
-        f'</div>'
-        f'<script>(function(){{'
-        f'const expAt={int(expires_epoch)*1000};const rsdAt={int(resend_after_epoch)*1000};'
-        f'function fmt(ms){{const s=Math.max(0,Math.ceil(ms/1000));const m=Math.floor(s/60);const r=s%60;return String(m).padStart(2,"0")+":"+String(r).padStart(2,"0");}}'
-        f'function tick(){{const now=Date.now();const e=document.getElementById("exp-{widget_uid}");const r=document.getElementById("rsd-{widget_uid}");'
-        f'if(e){{e.textContent=(expAt<=now)?"Expired":fmt(expAt-now);if(expAt<=now)e.style.color="#DC2626";}}'
-        f'if(r){{r.textContent=(rsdAt<=now)?"Ready":Math.ceil((rsdAt-now)/1000)+"s";if(rsdAt<=now)r.style.color="#0E9F6E";}}}}'
-        f'tick();setInterval(tick,1000);'
-        f'}})();</script>'
-    )
-    components.html(html_code, height=44)
 
 
 def _render_password_strength_meter(password: str, confirm_password: str = "") -> None:
@@ -129,7 +106,7 @@ if session_user is None:
     render_soft_hero(
         headline_prefix="Medical Connect with AI —",
         headline_accent="Admin Authentication Portal",
-        subtitle="Authorized Admin Sign Up with dual Email & +91 SMS OTP, bcrypt encryption, JWT auth & Forgot Password.",
+        subtitle="Authorized Admin Sign In & Sign Up using Full Name, Email ID, +91 Phone Number, bcrypt security & JWT auth.",
         tone="admin",
         accent_color="blue",
         show_doctor=True,
@@ -152,152 +129,109 @@ if session_user is None:
             f'<div><h3 style="margin:0;">Medical Connect with AI</h3>'
             f'<small style="color:#0E5CD6;font-weight:700;">MediFind AI &bull; Authorized Admin Security</small></div></div>'
             f'<ul class="mf-portal-list">'
-            f"<li><b>Authorized Sign Up:</b> Requires valid Email OTP, +91 Phone OTP &amp; Super-Admin Invitation or Approval.</li>"
+            f"<li><b>Direct Identity Login:</b> Verifies Admin Full Name, Email ID, +91 Phone Number &amp; Password directly (no OTP required).</li>"
             f"<li><b>bcrypt Security:</b> Enforces 8+ chars, uppercase, lowercase, digit &amp; special character.</li>"
-            f"<li><b>5-Min Hashed OTP:</b> Single-use HMAC-SHA256 OTPs with 30s cooldown &amp; attempt lockouts.</li>"
+            f"<li><b>Authorized Sign Up:</b> Registers with Full Name, Email ID &amp; +91 Phone Number (Super-Admin approval for new accounts).</li>"
             f"<li><b>JWT Route Guard:</b> Signed sessions revocable cleanly on Logout &amp; Password Reset.</li>"
             f"<li><b>RBAC Isolation:</b> Customers and pharmacy owners are blocked from admin routes.</li>"
             f"</ul></div>"
         )
-        prov = get_otp_provider_status()
-        if prov["email_configured"] and prov["sms_configured"]:
-            st.success(f"OTP Gateways Ready: Email SMTP + SMS ({prov['sms_provider'].upper()}).")
-        else:
-            missing_list = list(dict.fromkeys(prov["email_missing_vars"] + prov["sms_missing_vars"]))
-            st.warning(
-                "Real Email/SMS OTP delivery requires credentials in `.env`. "
-                f"Missing env vars: `{', '.join(missing_list)}`"
+        st.info(
+            "**Default Demo Admin (DEMO DATA):**\n\n"
+            "• **Name:** `MediFind Platform Admin`\n"
+            "• **Email:** `admin@medifind.ai`\n"
+            "• **Phone:** `9000000001`\n"
+            "• **Password:** `Admin@123`"
+        )
+        db_code, db_info = admin_api_request("GET", "/api/db/health")
+        if db_code == 200 and db_info.get("connected"):
+            db_label = str(db_info.get("backend", "mysql")).upper()
+            db_target = (
+                f"{db_info.get('host')}:{db_info.get('port')}/{db_info.get('database')}"
+                if db_label == "MYSQL"
+                else str(db_info.get("database", "medifind.db"))
             )
+            st.success(f"Database Connected: {db_label} (`{db_target}`, {db_info.get('latency_ms', 0)} ms)")
+        else:
+            st.error(f"Database Connection Issue: {db_info.get('error', 'Check .env database credentials.')}")
 
     with col_auth:
         auth_view = st.session_state["admin_auth_view"]
 
         if auth_view == "login":
             render_callout(
-                "Only approved authorized administrators can sign in. Requires Email ID, Password & real OTP verification.",
+                "Only approved authorized administrators can sign in. Enter your registered Name, Email ID, +91 Phone Number, and Password.",
                 kind="warning",
                 title="Admin Login Policy",
             )
             with st.container(border=True):
                 render_html('<div style="font-weight:800;font-size:1.08rem;color:#0B2545;margin-bottom:0.35rem;">🔐 Admin Sign In</div>')
-                adm_email = st.text_input("Registered Email ID", placeholder="e.g., admin@medifind.ai", key="adm_login_email")
                 show_login_pw = st.checkbox("👁️ Show Password", value=False, key="adm_login_show_pw")
-                adm_pw = st.text_input(
-                    "Password",
-                    type=("default" if show_login_pw else "password"),
-                    placeholder="Enter your password",
-                    key="adm_login_pw",
-                )
+                with st.form("adm_direct_login_form"):
+                    adm_name = st.text_input("Full Name", placeholder="e.g., MediFind Platform Admin", key="adm_login_name")
+                    adm_email = st.text_input("Email ID", placeholder="e.g., admin@medifind.ai", key="adm_login_email")
 
-                b_send, b_resend, b_fp = st.columns([1.2, 1.35, 1.0])
-                with b_send:
-                    send_clicked = st.button("📩 Send OTP", key="adm_send_otp_btn", type="primary", width="stretch")
-                with b_resend:
-                    resend_clicked = st.button("🔄 Resend OTP", key="adm_resend_otp_btn", type="secondary", width="stretch")
-                with b_fp:
-                    if st.button("Forgot Password?", key="adm_goto_forgot_btn", type="secondary", width="stretch"):
-                        st.session_state["admin_auth_view"] = "forgot"
-                        st.rerun()
-
-                if send_clicked or resend_clicked:
-                    with st.spinner("Verifying credentials and sending real OTP..."):
-                        code, data = admin_api_request(
-                            "POST",
-                            "/api/admin/login/send-otp",
-                            payload={"email": adm_email, "password": adm_pw},
+                    lp_pre, lp_inp = st.columns([0.85, 3.25], vertical_alignment="center")
+                    with lp_pre:
+                        render_html(
+                            '<div style="background:#EFF6FF;border:1px solid #BFDBFE;color:#0E5CD6;'
+                            'font-weight:700;text-align:center;padding:0.52rem 0.4rem;border-radius:10px;margin-top:1.45rem;">🇮🇳 +91</div>'
                         )
-                    if code == 200:
-                        st.session_state["adm_otp_challenge"] = data
-                        st.session_state["adm_otp_verified"] = False
-                        st.success(data.get("message", "OTP dispatched!"))
-                    else:
-                        st.error(data.get("message", "Could not send login OTP."))
-                        if data.get("missing_env_vars"):
-                            st.info("Configure `.env`: " + ", ".join(f"`{v}`" for v in data["missing_env_vars"]))
+                    with lp_inp:
+                        adm_phone = st.text_input("Phone Number (+91)", placeholder="10-digit Indian mobile (e.g., 9000000001)", key="adm_login_phone")
 
-                active_ch = st.session_state.get("adm_otp_challenge")
-                if active_ch:
-                    sms_stat = "SMS (+91) Sent" if active_ch.get("sms_delivered") else "SMS Skipped/Pending"
-                    mail_stat = "Email Sent" if active_ch.get("email_delivered") else "Email Skipped/Pending"
-                    st.caption(f"Channels: **{mail_stat}** · **{sms_stat}** | Account: `{active_ch.get('email')}`")
-                    _render_otp_countdown_widget(active_ch["expires_epoch"], active_ch["resend_after_epoch"], "login")
-
-                v_inp, v_btn = st.columns([2.6, 1.4], vertical_alignment="bottom")
-                with v_inp:
-                    otp_entry = st.text_input("Enter OTP", max_chars=6, placeholder="6-digit OTP", key="adm_otp_code_input")
-                with v_btn:
-                    verify_clicked = st.button("✅ Verify OTP", key="adm_verify_otp_btn", type="secondary", width="stretch")
-
-                if verify_clicked:
-                    if not active_ch:
-                        st.warning("Click **Send OTP** first to request your 6-digit code.")
-                    else:
-                        with st.spinner("Verifying OTP hash..."):
-                            vc, vdata = admin_api_request(
-                                "POST",
-                                "/api/admin/otp/verify",
-                                payload={"challenge_id": active_ch["challenge_id"], "otp": otp_entry, "purpose": "login"},
-                            )
-                        if vc == 200 and vdata.get("verified"):
-                            st.session_state["adm_otp_verified"] = True
-                            st.success(vdata.get("message", "OTP verified!"))
-                        else:
-                            st.session_state["adm_otp_verified"] = False
-                            st.error(vdata.get("message", "Invalid or expired OTP."))
-
-                if st.session_state.get("adm_otp_verified") and active_ch:
-                    render_html(
-                        '<div style="padding:0.5rem 0.8rem;border-radius:10px;background:#ECFDF5;'
-                        'border:1px solid #A7F3D0;color:#065F46;font-weight:700;margin-bottom:0.55rem;">'
-                        '✅ Identity OTP Verified &mdash; Ready to Sign In</div>'
+                    adm_pw = st.text_input(
+                        "Password",
+                        type=("default" if show_login_pw else "password"),
+                        placeholder="Enter your password",
+                        key="adm_login_pw",
                     )
+                    signin_clicked = st.form_submit_button("🔐 Sign In", key="adm_final_login_btn", type="primary", width="stretch")
 
-                if st.button("🔐 Sign In", key="adm_final_login_btn", type="primary", width="stretch"):
-                    if not active_ch or not st.session_state.get("adm_otp_verified"):
-                        st.error("Please request and verify your 6-digit OTP before clicking Sign In.")
+                if signin_clicked:
+                    with st.spinner("Verifying Name, Email ID, +91 Phone & Password..."):
+                        lc, ldata = admin_api_request(
+                            "POST",
+                            "/api/admin/login/direct",
+                            payload={
+                                "full_name": adm_name,
+                                "email": adm_email,
+                                "phone": adm_phone,
+                                "password": adm_pw,
+                            },
+                        )
+                    if lc == 200 and ldata.get("token"):
+                        st.session_state["admin_jwt"] = ldata["token"]
+                        st.session_state["auth_user"] = ldata["admin"]
+                        st.session_state["admin_page"] = "Admin Overview"
+                        st.rerun()
                     else:
-                        with st.spinner("Signing in and issuing Admin JWT session..."):
-                            lc, ldata = admin_api_request(
-                                "POST",
-                                "/api/admin/login/complete",
-                                payload={
-                                    "email": adm_email,
-                                    "password": adm_pw,
-                                    "challenge_id": active_ch["challenge_id"],
-                                },
-                            )
-                        if lc == 200 and ldata.get("token"):
-                            st.session_state["admin_jwt"] = ldata["token"]
-                            st.session_state["auth_user"] = ldata["admin"]
-                            st.session_state["admin_page"] = "Admin Overview"
-                            st.session_state.pop("adm_otp_challenge", None)
-                            st.session_state.pop("adm_otp_verified", None)
-                            st.rerun()
-                        else:
-                            st.error(ldata.get("message", "Admin sign in failed."))
+                        st.error(ldata.get("message", "Admin sign in failed."))
 
                 st.divider()
-                nav_l, nav_r = st.columns([2.2, 1.5], vertical_alignment="center")
+                nav_l, nav_r, nav_fp = st.columns([1.8, 1.3, 1.1], vertical_alignment="center")
                 with nav_l:
-                    st.caption("Don't have an account? Register with Super-Admin invitation or approval.")
+                    st.caption("Need an admin account or reset?")
                 with nav_r:
                     if st.button("Register as Admin →", key="adm_goto_register_btn", type="secondary", width="stretch"):
                         st.session_state["admin_auth_view"] = "register"
                         st.rerun()
+                with nav_fp:
+                    if st.button("Forgot Password?", key="adm_goto_forgot_btn", type="secondary", width="stretch"):
+                        st.session_state["admin_auth_view"] = "forgot"
+                        st.rerun()
 
         elif auth_view == "register":
             render_callout(
-                "Authorized Registration: Verify both Email OTP & +91 Phone OTP. Provide a Super-Admin Invitation Code for instant approval, or submit for Super-Admin review.",
+                "Register as Admin: Enter your Full Name, Email ID, and +91 Phone Number, then create a strong password. Submitted accounts await Super-Admin approval.",
                 kind="info",
-                title="Super-Admin Authorization Required",
+                title="Admin Account Registration",
             )
             with st.container(border=True):
                 render_html('<div style="font-weight:800;font-size:1.08rem;color:#0B2545;margin-bottom:0.35rem;">🛡️ Admin Registration (Sign Up)</div>')
-                r1, r2 = st.columns(2)
-                with r1:
-                    reg_name = st.text_input("Full Name", placeholder="e.g., Dr. Kavya Nair", key="adm_reg_name")
-                with r2:
-                    reg_code = st.text_input("Admin ID", placeholder="e.g., ADM-2026-02", key="adm_reg_code")
+                reg_name = st.text_input("Full Name", placeholder="e.g., Dr. Kavya Nair", key="adm_reg_name")
+
+                reg_email = st.text_input("Email ID", placeholder="e.g., admin.user@medifind.ai", key="adm_reg_email")
 
                 p_pre, p_inp = st.columns([0.85, 3.25], vertical_alignment="center")
                 with p_pre:
@@ -308,8 +242,6 @@ if session_user is None:
                 with p_inp:
                     reg_phone = st.text_input("Phone Number (+91)", placeholder="10-digit Indian mobile", key="adm_reg_phone")
 
-                reg_email = st.text_input("Email ID", placeholder="e.g., admin.user@medifind.ai", key="adm_reg_email")
-
                 show_reg_pw = st.checkbox("👁️ Show / Hide Password", value=False, key="adm_reg_show_pw")
                 pw_type = "default" if show_reg_pw else "password"
                 pw_c1, pw_c2 = st.columns(2)
@@ -319,116 +251,23 @@ if session_user is None:
                     reg_conf_pw = st.text_input("Confirm Password", type=pw_type, placeholder="Re-enter password", key="adm_reg_conf_pw")
                 _render_password_strength_meter(reg_pw, reg_conf_pw)
 
-                # Email OTP Verification section
-                st.markdown("##### 1. Email OTP Verification")
-                eo1, eo2, eo3 = st.columns([1.2, 1.3, 1.2], vertical_alignment="bottom")
-                with eo1:
-                    if st.button("📧 Send Email OTP", key="adm_reg_send_email_btn", type="secondary", width="stretch"):
-                        with st.spinner("Sending Email OTP..."):
-                            ec, edata = admin_api_request("POST", "/api/admin/register/send-email-otp", payload={"email": reg_email})
-                        if ec == 200:
-                            st.session_state["adm_reg_email_ch"] = edata
-                            st.session_state["adm_reg_email_verified"] = False
-                            st.success(edata.get("message", "Email OTP sent!"))
-                        else:
-                            st.error(edata.get("message", "Failed to send Email OTP."))
-                reg_em_ch = st.session_state.get("adm_reg_email_ch")
-                with eo2:
-                    em_otp_val = st.text_input("Email 6-digit OTP", max_chars=6, key="adm_reg_email_otp_in", label_visibility="collapsed", placeholder="Email OTP")
-                with eo3:
-                    if st.button("✅ Verify Email OTP", key="adm_reg_ver_email_btn", type="secondary", width="stretch"):
-                        if not reg_em_ch:
-                            st.warning("Send Email OTP first.")
-                        else:
-                            vc, vdata = admin_api_request(
-                                "POST",
-                                "/api/admin/register/verify-email-otp",
-                                payload={"reg_otp_id": reg_em_ch["reg_otp_id"], "email": reg_email, "otp": em_otp_val},
-                            )
-                            if vc == 200 and vdata.get("verified"):
-                                st.session_state["adm_reg_email_verified"] = True
-                                st.success(vdata["message"])
-                            else:
-                                st.session_state["adm_reg_email_verified"] = False
-                                st.error(vdata.get("message", "Email OTP failed."))
-                if reg_em_ch and not st.session_state.get("adm_reg_email_verified"):
-                    _render_otp_countdown_widget(reg_em_ch["expires_epoch"], reg_em_ch["resend_after_epoch"], "reg_em")
-                if st.session_state.get("adm_reg_email_verified"):
-                    st.success("✅ Email Verification Status: Verified")
-
-                # Phone (+91) OTP Verification section
-                st.markdown("##### 2. Phone OTP Verification (+91)")
-                po1, po2, po3 = st.columns([1.2, 1.3, 1.2], vertical_alignment="bottom")
-                with po1:
-                    if st.button("📱 Send Phone OTP", key="adm_reg_send_phone_btn", type="secondary", width="stretch"):
-                        with st.spinner("Sending +91 SMS OTP..."):
-                            pc, pdata = admin_api_request("POST", "/api/admin/register/send-phone-otp", payload={"phone": reg_phone})
-                        if pc == 200:
-                            st.session_state["adm_reg_phone_ch"] = pdata
-                            st.session_state["adm_reg_phone_verified"] = False
-                            st.success(pdata.get("message", "Phone OTP sent!"))
-                        else:
-                            st.error(pdata.get("message", "Failed to send SMS OTP."))
-                reg_ph_ch = st.session_state.get("adm_reg_phone_ch")
-                with po2:
-                    ph_otp_val = st.text_input("Phone 6-digit OTP", max_chars=6, key="adm_reg_phone_otp_in", label_visibility="collapsed", placeholder="Phone OTP")
-                with po3:
-                    if st.button("✅ Verify Phone OTP", key="adm_reg_ver_phone_btn", type="secondary", width="stretch"):
-                        if not reg_ph_ch:
-                            st.warning("Send Phone OTP first.")
-                        else:
-                            pvc, pvdata = admin_api_request(
-                                "POST",
-                                "/api/admin/register/verify-phone-otp",
-                                payload={"reg_otp_id": reg_ph_ch["reg_otp_id"], "phone": reg_phone, "otp": ph_otp_val},
-                            )
-                            if pvc == 200 and pvdata.get("verified"):
-                                st.session_state["adm_reg_phone_verified"] = True
-                                st.success(pvdata["message"])
-                            else:
-                                st.session_state["adm_reg_phone_verified"] = False
-                                st.error(pvdata.get("message", "Phone OTP failed."))
-                if reg_ph_ch and not st.session_state.get("adm_reg_phone_verified"):
-                    _render_otp_countdown_widget(reg_ph_ch["expires_epoch"], reg_ph_ch["resend_after_epoch"], "reg_ph")
-                if st.session_state.get("adm_reg_phone_verified"):
-                    st.success("✅ Phone (+91) Verification Status: Verified")
-
-                inv_code = st.text_input(
-                    "Super-Admin Invitation Code (Optional — leave blank to request Super-Admin approval)",
-                    placeholder="e.g., INV-XXXX-YYYY",
-                    key="adm_reg_invite_code",
-                )
-
                 if st.button("🛡️ Register Admin", key="adm_register_submit_btn", type="primary", width="stretch"):
-                    if not reg_em_ch or not st.session_state.get("adm_reg_email_verified"):
-                        st.error("Please verify your Email OTP before registering.")
-                    elif not reg_ph_ch or not st.session_state.get("adm_reg_phone_verified"):
-                        st.error("Please verify your Phone (+91) OTP before registering.")
+                    with st.spinner("Creating Admin account with bcrypt encryption..."):
+                        rc, rdata = admin_api_request(
+                            "POST",
+                            "/api/admin/register/direct",
+                            payload={
+                                "full_name": reg_name,
+                                "phone": reg_phone,
+                                "email": reg_email,
+                                "password": reg_pw,
+                                "confirm_password": reg_conf_pw,
+                            },
+                        )
+                    if rc == 201:
+                        st.success(rdata["message"])
                     else:
-                        with st.spinner("Creating Admin account with bcrypt encryption..."):
-                            rc, rdata = admin_api_request(
-                                "POST",
-                                "/api/admin/register",
-                                payload={
-                                    "full_name": reg_name,
-                                    "admin_code": reg_code,
-                                    "phone": reg_phone,
-                                    "email": reg_email,
-                                    "password": reg_pw,
-                                    "confirm_password": reg_conf_pw,
-                                    "email_reg_otp_id": reg_em_ch["reg_otp_id"],
-                                    "phone_reg_otp_id": reg_ph_ch["reg_otp_id"],
-                                    "invitation_code": inv_code,
-                                },
-                            )
-                        if rc == 201:
-                            st.success(rdata["message"])
-                            st.session_state.pop("adm_reg_email_ch", None)
-                            st.session_state.pop("adm_reg_email_verified", None)
-                            st.session_state.pop("adm_reg_phone_ch", None)
-                            st.session_state.pop("adm_reg_phone_verified", None)
-                        else:
-                            st.error(rdata.get("message", "Admin registration failed."))
+                        st.error(rdata.get("message", "Admin registration failed."))
 
                 st.divider()
                 nv1, nv2 = st.columns([2.2, 1.5], vertical_alignment="center")
@@ -440,54 +279,25 @@ if session_user is None:
                         st.rerun()
 
         else:
-            # Forgot Password View
+            # Forgot Password View (OTP-free Name + Email + Phone verification)
             render_callout(
-                "Reset your administrator password by verifying a real 6-digit OTP sent to your registered Email & +91 Mobile.",
+                "Reset your administrator password by confirming your registered Name, Email ID, and +91 Phone Number.",
                 kind="info",
                 title="Administrator Password Recovery",
             )
             with st.container(border=True):
                 render_html('<div style="font-weight:800;font-size:1.08rem;color:#0B2545;margin-bottom:0.35rem;">🔑 Forgot Password</div>')
+                fp_name = st.text_input("Full Name", placeholder="e.g., MediFind Platform Admin", key="adm_fp_name")
                 fp_email = st.text_input("Registered Email ID", placeholder="e.g., admin@medifind.ai", key="adm_fp_email")
-                f_b1, f_b2 = st.columns(2)
-                with f_b1:
-                    fp_send = st.button("📩 Send Reset OTP", key="adm_fp_send_btn", type="primary", width="stretch")
-                with f_b2:
-                    fp_resend = st.button("🔄 Resend OTP", key="adm_fp_resend_btn", type="secondary", width="stretch")
 
-                if fp_send or fp_resend:
-                    with st.spinner("Sending password-reset OTP..."):
-                        rc, rdata = admin_api_request("POST", "/api/admin/forgot-password/request", payload={"email": fp_email})
-                    if rc == 200:
-                        st.session_state["adm_reset_challenge"] = rdata
-                        st.session_state["adm_reset_verified"] = False
-                        st.success(rdata.get("message", "Reset OTP sent!"))
-                    else:
-                        st.error(rdata.get("message", "Could not send password reset OTP."))
-
-                reset_ch = st.session_state.get("adm_reset_challenge")
-                if reset_ch:
-                    _render_otp_countdown_widget(reset_ch["expires_epoch"], reset_ch["resend_after_epoch"], "forgot")
-
-                f_o1, f_o2 = st.columns([2.5, 1.4], vertical_alignment="bottom")
-                with f_o1:
-                    fp_otp = st.text_input("Enter OTP", max_chars=6, placeholder="6-digit OTP", key="adm_fp_otp")
-                with f_o2:
-                    if st.button("✅ Verify OTP", key="adm_fp_ver_btn", type="secondary", width="stretch"):
-                        if not reset_ch:
-                            st.warning("Click **Send Reset OTP** first.")
-                        else:
-                            fvc, fvdata = admin_api_request(
-                                "POST",
-                                "/api/admin/otp/verify",
-                                payload={"challenge_id": reset_ch["challenge_id"], "otp": fp_otp, "purpose": "password_reset"},
-                            )
-                            if fvc == 200 and fvdata.get("verified"):
-                                st.session_state["adm_reset_verified"] = True
-                                st.success(fvdata["message"])
-                            else:
-                                st.session_state["adm_reset_verified"] = False
-                                st.error(fvdata.get("message", "Invalid or expired OTP."))
+                fp_pre, fp_inp = st.columns([0.85, 3.25], vertical_alignment="center")
+                with fp_pre:
+                    render_html(
+                        '<div style="background:#EFF6FF;border:1px solid #BFDBFE;color:#0E5CD6;'
+                        'font-weight:700;text-align:center;padding:0.52rem 0.4rem;border-radius:10px;margin-top:1.45rem;">🇮🇳 +91</div>'
+                    )
+                with fp_inp:
+                    fp_phone = st.text_input("Registered Phone Number (+91)", placeholder="10-digit Indian mobile", key="adm_fp_phone")
 
                 show_fp_pw = st.checkbox("👁️ Show / Hide New Password", value=False, key="adm_fp_show_pw")
                 fp_type = "default" if show_fp_pw else "password"
@@ -496,27 +306,22 @@ if session_user is None:
                 _render_password_strength_meter(fp_new_pw, fp_conf_pw)
 
                 if st.button("🔁 Update Admin Password", key="adm_fp_reset_btn", type="primary", width="stretch"):
-                    if not reset_ch:
-                        st.warning("Click **Send Reset OTP** first.")
+                    with st.spinner("Updating password with bcrypt..."):
+                        rsc, rsdata = admin_api_request(
+                            "POST",
+                            "/api/admin/forgot-password/direct",
+                            payload={
+                                "full_name": fp_name,
+                                "email": fp_email,
+                                "phone": fp_phone,
+                                "new_password": fp_new_pw,
+                                "confirm_password": fp_conf_pw,
+                            },
+                        )
+                    if rsc == 200:
+                        st.success(rsdata.get("message", "Password updated successfully!"))
                     else:
-                        with st.spinner("Updating password with bcrypt..."):
-                            rsc, rsdata = admin_api_request(
-                                "POST",
-                                "/api/admin/forgot-password/reset",
-                                payload={
-                                    "email": fp_email,
-                                    "challenge_id": reset_ch["challenge_id"],
-                                    "otp": fp_otp if not st.session_state.get("adm_reset_verified") else "",
-                                    "new_password": fp_new_pw,
-                                    "confirm_password": fp_conf_pw,
-                                },
-                            )
-                        if rsc == 200:
-                            st.session_state.pop("adm_reset_challenge", None)
-                            st.session_state.pop("adm_reset_verified", None)
-                            st.success(rsdata.get("message", "Password updated successfully!"))
-                        else:
-                            st.error(rsdata.get("message", "Password reset failed."))
+                        st.error(rsdata.get("message", "Password reset failed."))
 
                 st.divider()
                 if st.button("← Back to Sign In", key="adm_fp_to_login_btn", type="secondary", width="stretch"):

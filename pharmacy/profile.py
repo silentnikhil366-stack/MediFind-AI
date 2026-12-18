@@ -8,6 +8,7 @@ import streamlit as st
 
 from database.db import fetch_all, fetch_one, transaction
 from utils.helpers import format_timestamp_short, log_activity
+from utils.live_gps_component import render_gps_locator_widget
 from utils.maps import BENGALURU_LOCATIONS, DEFAULT_LOCATION
 from utils.ui_components import render_html, render_section_header, status_pill_html
 from utils.validators import validate_coordinates, validate_mobile, validate_name
@@ -23,6 +24,7 @@ def register_or_update_pharmacy(
     latitude: float,
     longitude: float,
     pharmacy_id: Optional[int] = None,
+    pincode: str = "",
     db_path: Optional[str | Path] = None,
 ) -> Tuple[bool, str, Optional[int]]:
     """Create a Pending pharmacy or update an existing owned pharmacy."""
@@ -44,15 +46,16 @@ def register_or_update_pharmacy(
 
     clean_addr = address.strip()
     clean_city = (city or "Bengaluru").strip()
+    clean_pin = "".join(ch for ch in (pincode or "") if ch.isdigit())[:6]
 
     if pharmacy_id is None:
         with transaction(db_path) as conn:
             cur = conn.execute(
                 """
-                INSERT INTO Pharmacies (owner_id, name, address, city, contact_number, latitude, longitude, status, is_demo_data)
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'Pending', 0)
+                INSERT INTO Pharmacies (owner_id, name, address, city, pincode, contact_number, latitude, longitude, status, is_demo_data)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Pending', 0)
                 """,
-                (owner_id, clean_name, clean_addr, clean_city, clean_contact, float(latitude), float(longitude)),
+                (owner_id, clean_name, clean_addr, clean_city, clean_pin, clean_contact, float(latitude), float(longitude)),
             )
             new_pid = int(cur.lastrowid)
 
@@ -79,11 +82,11 @@ def register_or_update_pharmacy(
         conn.execute(
             """
             UPDATE Pharmacies
-            SET name = ?, address = ?, city = ?, contact_number = ?, latitude = ?, longitude = ?,
+            SET name = ?, address = ?, city = ?, pincode = ?, contact_number = ?, latitude = ?, longitude = ?,
                 updated_at = datetime('now', 'localtime')
             WHERE pharmacy_id = ? AND owner_id = ?
             """,
-            (clean_name, clean_addr, clean_city, clean_contact, float(latitude), float(longitude), pharmacy_id, owner_id),
+            (clean_name, clean_addr, clean_city, clean_pin, clean_contact, float(latitude), float(longitude), pharmacy_id, owner_id),
         )
     log_activity(
         actor_id=owner_id,
@@ -137,7 +140,7 @@ def render_pharmacy_profile(user: dict[str, Any]) -> None:
             render_html(
                 f'<div class="mf-card">'
                 f'<b>{escape(ph["name"])}</b> {pill} {demo_tag}<br/>'
-                f'<span>{escape(ph["address"])}, {escape(ph["city"])} | Contact: {escape(ph["contact_number"])}</span><br/>'
+                f'<span>{escape(ph["address"])}, {escape(ph["city"])} {escape(ph.get("pincode") or "")} | Contact: {escape(ph["contact_number"])}</span><br/>'
                 f'<small>Coordinates: ({ph["latitude"]:.4f}, {ph["longitude"]:.4f}) &middot; Updated: {escape(format_timestamp_short(ph["updated_at"]))}</small>'
                 f'</div>'
             )
@@ -149,17 +152,42 @@ def render_pharmacy_profile(user: dict[str, Any]) -> None:
         )
         cur_ph = next(p for p in pharmacies if p["pharmacy_id"] == selected_edit)
 
+        owner_gps = render_gps_locator_widget(
+            key="owner_store_gps",
+            lat=st.session_state.get("owner_gps_lat", float(cur_ph["latitude"])),
+            lon=st.session_state.get("owner_gps_lon", float(cur_ph["longitude"])),
+            accuracy=float(st.session_state.get("owner_gps_acc", 0.0)),
+            permission_granted=bool(st.session_state.get("owner_gps_granted", False)),
+            source="gps" if st.session_state.get("owner_gps_granted") else "preset",
+            area_label=f"Store GPS ({cur_ph['name']})",
+            auto_fetch_if_granted=False,
+            save_consent=False,
+        )
+        if isinstance(owner_gps, dict) and owner_gps.get("nonce") != st.session_state.get("owner_last_gps_nonce"):
+            st.session_state["owner_last_gps_nonce"] = owner_gps.get("nonce")
+            if owner_gps.get("permission_granted") and owner_gps.get("lat") is not None:
+                st.session_state["owner_gps_lat"] = round(float(owner_gps["lat"]), 6)
+                st.session_state["owner_gps_lon"] = round(float(owner_gps["lon"]), 6)
+                st.session_state["owner_gps_acc"] = float(owner_gps.get("accuracy") or 0.0)
+                st.session_state["owner_gps_granted"] = True
+                st.rerun()
+
+        edit_lat_def = float(st.session_state.get("owner_gps_lat")) if st.session_state.get("owner_gps_granted") else float(cur_ph["latitude"])
+        edit_lon_def = float(st.session_state.get("owner_gps_lon")) if st.session_state.get("owner_gps_granted") else float(cur_ph["longitude"])
+
         with st.form("edit_pharmacy_form"):
             st.markdown("#### Update Pharmacy Details")
             name = st.text_input("Pharmacy Name", value=cur_ph["name"])
             address = st.text_input("Address", value=cur_ph["address"])
-            c1, c2 = st.columns(2)
+            c1, c2, c3 = st.columns([1.2, 0.8, 1.2])
             with c1:
                 city = st.text_input("City", value=cur_ph["city"])
-                lat = st.number_input("Latitude", value=float(cur_ph["latitude"]), format="%.6f")
+                lat = st.number_input("Latitude", value=edit_lat_def, format="%.6f")
             with c2:
+                pin_val = st.text_input("PIN Code", value=cur_ph.get("pincode") or "", placeholder="e.g., 560038")
+            with c3:
                 contact = st.text_input("Contact Number", value=cur_ph["contact_number"])
-                lon = st.number_input("Longitude", value=float(cur_ph["longitude"]), format="%.6f")
+                lon = st.number_input("Longitude", value=edit_lon_def, format="%.6f")
 
             if st.form_submit_button("Save Profile Changes", type="primary", width="stretch"):
                 ok, msg, _ = register_or_update_pharmacy(
@@ -168,6 +196,7 @@ def render_pharmacy_profile(user: dict[str, Any]) -> None:
                     name=name,
                     address=address,
                     city=city,
+                    pincode=pin_val,
                     contact_number=contact,
                     latitude=lat,
                     longitude=lon,
@@ -187,11 +216,13 @@ def render_pharmacy_profile(user: dict[str, Any]) -> None:
         with st.form("new_pharmacy_form"):
             n_name = st.text_input("Pharmacy Name", placeholder="e.g., Arogyam Community Pharmacy")
             n_addr = st.text_input("Street Address", placeholder="e.g., 22, MG Road, Indiranagar, Bengaluru")
-            c1, c2 = st.columns(2)
+            c1, c2, c3 = st.columns([1.2, 0.8, 1.2])
             with c1:
                 n_city = st.text_input("City", value="Bengaluru")
                 n_lat = st.number_input("Latitude", value=float(def_lat), format="%.6f")
             with c2:
+                n_pin = st.text_input("PIN Code", placeholder="e.g., 560038")
+            with c3:
                 n_contact = st.text_input("Contact Number", placeholder="10-digit mobile or landline")
                 n_lon = st.number_input("Longitude", value=float(def_lon), format="%.6f")
 
@@ -203,6 +234,7 @@ def render_pharmacy_profile(user: dict[str, Any]) -> None:
                     name=n_name,
                     address=n_addr,
                     city=n_city,
+                    pincode=n_pin,
                     contact_number=n_contact,
                     latitude=n_lat,
                     longitude=n_lon,

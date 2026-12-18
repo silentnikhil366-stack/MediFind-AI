@@ -4,9 +4,10 @@ from pathlib import Path
 
 import streamlit as st
 
+from database.db import DatabaseConnectionError, validate_db_connection
 from database.sample_data import seed_demo_data
 from database.schema import init_db
-from utils.ui_components import ensure_brand_logo
+from utils.ui_components import ensure_brand_logo, render_callout
 
 BASE_DIR = Path(__file__).resolve().parent
 CSS_PATH = BASE_DIR / "assets" / "styles.css"
@@ -19,11 +20,27 @@ def inject_custom_css() -> None:
 
 
 def init_application() -> None:
-    """Initialize SQLite schema, demo seed data, brand logo, and global CSS."""
-    init_db()
-    seed_demo_data()
+    """Validate database connectivity, initialize schema & seed data, brand logo, and global CSS."""
     ensure_brand_logo()
     inject_custom_css()
+    db_info = validate_db_connection()
+    if not db_info.get("connected"):
+        render_callout(
+            f"Primary database ({str(db_info.get('backend', 'mysql')).upper()}) connection failed: {db_info.get('error', 'Unknown error')}",
+            kind="danger",
+            title="Database Connection Error",
+        )
+        st.info(
+            "Configure `DB_BACKEND`, `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD`, and `MYSQL_DATABASE` "
+            "inside `.env`, ensure your MySQL server is running, and refresh the page."
+        )
+        st.stop()
+    try:
+        init_db()
+        seed_demo_data()
+    except DatabaseConnectionError as exc:
+        st.error(str(exc))
+        st.stop()
 
 
 def main() -> None:

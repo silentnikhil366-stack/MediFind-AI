@@ -34,27 +34,57 @@ def verify_otp_hash(otp_code: str, salt: str, expected_hash: str) -> bool:
     return hmac.compare_digest(actual_hash, expected_hash)
 
 
+_PLACEHOLDER_PREFIXES = (
+    "your_",
+    "yourgmail@",
+    "example@",
+    "acxxxxxxxx",
+    "+1xxxxxxxx",
+    "replace_with",
+    "<your",
+)
+
+
+def _is_unset_or_placeholder(val: str) -> bool:
+    """Detect blank values or unedited sample placeholders copied from templates."""
+    v = (val or "").strip()
+    if not v:
+        return True
+    vl = v.lower()
+    if vl in {"yourgmail@gmail.com", "changeme", "todo"}:
+        return True
+    if any(vl.startswith(p) for p in _PLACEHOLDER_PREFIXES):
+        return True
+    if len(v) >= 8 and set(v.lower().lstrip("+ac1")) == {"x"}:
+        return True
+    return False
+
+
 def get_smtp_missing_vars() -> list[str]:
-    """Return list of missing environment variable names required for SMTP email OTP."""
+    """Return list of missing or placeholder environment variable names required for SMTP email OTP."""
     required = ["SMTP_HOST", "SMTP_USERNAME", "SMTP_PASSWORD"]
-    missing = [var for var in required if not get_env(var)]
-    if not (get_env("SMTP_FROM_EMAIL") or get_env("SMTP_USERNAME")):
+    missing = [var for var in required if _is_unset_or_placeholder(get_env(var))]
+    from_val = get_env("SMTP_FROM_EMAIL") or get_env("SMTP_USERNAME")
+    if _is_unset_or_placeholder(from_val):
         missing.append("SMTP_FROM_EMAIL")
     return missing
 
 
 def get_sms_missing_vars() -> list[str]:
-    """Return list of missing environment variable names required for the active SMS provider."""
+    """Return list of missing or placeholder environment variable names required for the active SMS provider."""
     provider = (get_env("SMS_PROVIDER", "twilio") or "twilio").lower()
     if provider == "twilio":
-        missing = [v for v in ("TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN") if not get_env(v)]
-        if not (get_env("TWILIO_FROM_NUMBER") or get_env("TWILIO_MESSAGING_SERVICE_SID")):
+        missing = [v for v in ("TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN") if _is_unset_or_placeholder(get_env(v))]
+        sender_ok = not _is_unset_or_placeholder(get_env("TWILIO_FROM_NUMBER")) or not _is_unset_or_placeholder(
+            get_env("TWILIO_MESSAGING_SERVICE_SID")
+        )
+        if not sender_ok:
             missing.append("TWILIO_FROM_NUMBER")
         return missing
     if provider == "fast2sms":
-        return [] if get_env("FAST2SMS_API_KEY") else ["FAST2SMS_API_KEY"]
+        return [] if not _is_unset_or_placeholder(get_env("FAST2SMS_API_KEY")) else ["FAST2SMS_API_KEY"]
     if provider == "msg91":
-        return [v for v in ("MSG91_AUTH_KEY", "MSG91_TEMPLATE_ID") if not get_env(v)]
+        return [v for v in ("MSG91_AUTH_KEY", "MSG91_TEMPLATE_ID") if _is_unset_or_placeholder(get_env(v))]
     return ["SMS_PROVIDER"]
 
 
@@ -117,6 +147,8 @@ def send_email_otp(
     port = get_env_int("SMTP_PORT", 587)
     username = get_env("SMTP_USERNAME")
     password = get_env("SMTP_PASSWORD")
+    if "gmail" in host.lower() and len(password.replace(" ", "")) == 16:
+        password = password.replace(" ", "")
     from_email = get_env("SMTP_FROM_EMAIL") or username
     use_ssl = get_env_bool("SMTP_USE_SSL", False) or port == 465
     use_tls = get_env_bool("SMTP_USE_TLS", True) and not use_ssl
@@ -143,6 +175,18 @@ def send_email_otp(
                 server.login(username, password)
                 server.send_message(msg)
         return True, f"Email OTP sent to {recipient_email}.", []
+    except smtplib.SMTPAuthenticationError:
+        return (
+            False,
+            "SMTP authentication rejected. For Gmail, verify SMTP_USERNAME and use a 16-character Google App Password (not your regular Gmail password).",
+            [],
+        )
+    except smtplib.SMTPServerDisconnected:
+        return (
+            False,
+            "SMTP server closed the connection during login. Check SMTP_USERNAME, SMTP_PASSWORD (16-char App Password for Gmail), and port/TLS settings in .env.",
+            [],
+        )
     except Exception as exc:
         return False, f"SMTP email delivery error: {exc}", []
 

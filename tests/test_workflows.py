@@ -78,7 +78,7 @@ def test_02_and_11_owner_register_pharmacy_admin_approves_customer_finds(temp_db
 
     # Hidden before approval
     before_search = search_medicines("Montelukast", db_path=temp_db)
-    assert len(before_search["results"]) == 0
+    assert not any(r["pharmacy_id"] == pid for r in before_search["results"])
 
     ok_adm, _, admin = login_admin("admin", "Admin@123", db_path=temp_db)
     assert ok_adm and admin is not None
@@ -88,8 +88,9 @@ def test_02_and_11_owner_register_pharmacy_admin_approves_customer_finds(temp_db
 
     # Visible after approval
     after_search = search_medicines("Montelukast", db_path=temp_db)
-    assert len(after_search["results"]) == 1
-    assert after_search["results"][0]["pharmacy_name"] == "Kaveri Care Meds"
+    approved_matches = [r for r in after_search["results"] if r["pharmacy_id"] == pid]
+    assert len(approved_matches) == 1
+    assert approved_matches[0]["pharmacy_name"] == "Kaveri Care Meds"
 
 
 def test_03_record_sale_reduces_inventory_and_blocks_oversell(temp_db: str):

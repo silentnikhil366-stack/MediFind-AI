@@ -9,6 +9,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from aiml.stock_prediction import predict_pharmacy_stockouts
+from authentication.api_client import api_request
 from pharmacy.inventory import get_pharmacy_inventory
 from pharmacy.profile import render_pharmacy_selector
 from pharmacy.sales import get_pharmacy_sales
@@ -35,7 +36,16 @@ def render_stock_prediction(user: dict[str, Any]) -> None:
     )
 
     horizon = st.slider("Forecast Horizon (Days)", min_value=7, max_value=30, value=14, step=1)
-    predictions = predict_pharmacy_stockouts(pharmacy["pharmacy_id"], horizon_days=horizon)
+    pharm_jwt = st.session_state.get("pharmacy_jwt", "")
+    if pharm_jwt:
+        pcode, pdata = api_request(
+            "POST",
+            f"/api/predictions?pharmacy_id={pharmacy['pharmacy_id']}&horizon_days={horizon}",
+            jwt_token=pharm_jwt,
+        )
+        predictions = pdata.get("predictions", []) if pcode == 200 else predict_pharmacy_stockouts(pharmacy["pharmacy_id"], horizon_days=horizon)
+    else:
+        predictions = predict_pharmacy_stockouts(pharmacy["pharmacy_id"], horizon_days=horizon)
     if not predictions:
         st.info("Add inventory items to generate AI stock-out forecasts.")
         return
@@ -75,7 +85,7 @@ def render_stock_prediction(user: dict[str, Any]) -> None:
             width="stretch",
         )
 
-    render_section_header("Inspect Medicine Demand, Seasonality & Purchase Order Action")
+    render_section_header("Inspect Medicine Demand, Seasonality & Restock Action")
     med_map = {p["inventory_id"]: p for p in predictions}
     selected_id = st.selectbox(
         "Inspect Medicine Forecast",
@@ -100,13 +110,12 @@ def render_stock_prediction(user: dict[str, Any]) -> None:
 
     if chosen["recommended_purchase_qty"] > 0:
         if st.button(
-            f"🚚 Create Purchase Order for +{chosen['recommended_purchase_qty']} Units",
+            f"💊 Restock (+{chosen['recommended_purchase_qty']} Units) in Medicine Management",
             type="primary",
-            key="ai_create_po_btn",
+            key="ai_restock_med_mgmt_btn",
         ):
-            st.session_state["po_prefill_inv_id"] = chosen["inventory_id"]
-            st.session_state["po_prefill_qty"] = int(chosen["recommended_purchase_qty"])
-            st.session_state["owner_nav"] = "Suppliers & Purchases"
+            st.session_state["med_mgr_last_inv_id"] = chosen["inventory_id"]
+            st.session_state["owner_nav"] = "Medicine Management"
             st.rerun()
 
     fig = go.Figure()
@@ -239,7 +248,6 @@ def render_sales_analytics(user: dict[str, Any]) -> None:
                 "Min Stock": i["min_stock_level"],
                 "Sell Price": format_inr(i["price"]),
                 "Stock Value": format_inr(int(i["quantity"]) * float(i["price"])),
-                "Expiry": i["expiry_date"],
             }
             for i in inv_rows
         ])

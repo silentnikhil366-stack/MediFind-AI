@@ -24,11 +24,17 @@ def render_admin_analytics(admin_user: dict[str, Any]) -> None:
     pharmacies = fetch_all("SELECT pharmacy_id, name, status, created_at, is_demo_data FROM Pharmacies")
     search_logs = fetch_all(
         """
-        SELECT s.*, COALESCE(m.name || ' ' || m.strength, s.normalized_query) AS medicine_label
+        SELECT s.*, m.name AS med_name, m.strength AS med_strength
         FROM Medicine_Search_Logs s
         LEFT JOIN Medicines m ON m.medicine_id = s.matched_medicine_id
         """
     )
+    for row in search_logs:
+        row["medicine_label"] = (
+            f"{row['med_name']} {row['med_strength']}".strip()
+            if row.get("med_name")
+            else row.get("normalized_query", "")
+        )
     reservations = fetch_all(
         """
         SELECT
@@ -38,7 +44,8 @@ def render_admin_analytics(admin_user: dict[str, Any]) -> None:
             r.created_at,
             r.is_demo_data,
             p.name AS pharmacy_name,
-            m.name || ' ' || m.strength AS medicine_label,
+            m.name AS med_name,
+            m.strength AS med_strength,
             ri.quantity
         FROM Reservations r
         INNER JOIN Pharmacies p ON p.pharmacy_id = r.pharmacy_id
@@ -46,12 +53,15 @@ def render_admin_analytics(admin_user: dict[str, Any]) -> None:
         INNER JOIN Medicines m ON m.medicine_id = ri.medicine_id
         """
     )
+    for row in reservations:
+        row["medicine_label"] = f"{row['med_name']} {row['med_strength']}".strip()
     activity_logs = fetch_all("SELECT log_id, actor_name, actor_role, activity_type, description, created_at FROM Activity_Logs ORDER BY created_at DESC")
     inventory = fetch_all(
         """
         SELECT
             p.name AS pharmacy_name,
-            m.name || ' ' || m.strength AS medicine_label,
+            m.name AS med_name,
+            m.strength AS med_strength,
             i.quantity,
             i.price,
             i.updated_at,
@@ -61,6 +71,8 @@ def render_admin_analytics(admin_user: dict[str, Any]) -> None:
         INNER JOIN Medicines m ON m.medicine_id = i.medicine_id
         """
     )
+    for row in inventory:
+        row["medicine_label"] = f"{row['med_name']} {row['med_strength']}".strip()
 
     c1, c2 = st.columns(2)
     with c1:

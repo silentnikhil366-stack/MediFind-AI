@@ -1320,3 +1320,293 @@ def update_admin_approval_status(
         db_path=db_path,
     )
     return True, 200, {"message": f"Admin account '{target.get('admin_code') or target['username']}' marked as {new_status}."}
+
+
+def _find_admin_by_identity(
+    full_name: str,
+    phone_10: str,
+    email: str,
+    db_path: Optional[str | Path] = None,
+) -> Optional[dict[str, Any]]:
+    """Lookup Admin account matching Full Name, 10-digit Indian phone, and Email ID."""
+    return fetch_one(
+        """
+        SELECT * FROM Admins
+        WHERE LOWER(TRIM(full_name)) = LOWER(?)
+          AND mobile = ?
+          AND LOWER(TRIM(email)) = LOWER(?)
+        LIMIT 1
+        """,
+        (full_name.strip(), phone_10, email.strip()),
+        db_path=db_path,
+    )
+
+
+def authenticate_admin_direct(
+    full_name: str,
+    phone: str,
+    email: str,
+    password: str,
+    client_id: str = "local",
+    now_epoch: Optional[int] = None,
+    db_path: Optional[str | Path] = None,
+) -> Tuple[bool, int, dict[str, Any]]:
+    """Authenticate Admin directly via Name, Email ID, +91 Phone Number, and Password (without OTP) and issue HS256 JWT."""
+    ok_name, clean_name = validate_name(full_name, "Full Name")
+    if not ok_name:
+        return False, 400, {"message": clean_name}
+
+    ok_em, clean_email = validate_email(email)
+    if not ok_em:
+        return False, 400, {"message": clean_email}
+
+    ok_ph, phone_10, phone_e164 = validate_indian_phone_with_country(phone)
+    if not ok_ph:
+        return False, 400, {"message": phone_10}
+
+    if not password:
+        return False, 400, {"message": "Administrator password is required."}
+
+    now_ep = int(now_epoch if now_epoch is not None else time.time())
+    ok_rate, wait_rate = _check_rate_limit(
+        f"login_fail_direct:{phone_10}:{clean_email}:{client_id}",
+        max_requests=5,
+        window_seconds=900,
+        now_ep=now_ep,
+        record_attempt=False,
+        db_path=db_path,
+    )
+    if not ok_rate:
+        return False, 429, {"message": f"Too many failed login attempts. Try again in {wait_rate} seconds."}
+
+    admin_row = _find_admin_by_identity(clean_name, phone_10, clean_email, db_path=db_path)
+    if admin_row is None or not verify_password(password, admin_row["password_hash"]):
+        _check_rate_limit(
+            f"login_fail_direct:{phone_10}:{clean_email}:{client_id}",
+            max_requests=5,
+            window_seconds=900,
+            now_ep=now_ep,
+            record_attempt=True,
+            db_path=db_path,
+        )
+        return False, 401, {"message": "Invalid Name, Email ID, Phone Number, or Password."}
+
+    approval = admin_row.get("approval_status", "Approved")
+    if approval == "Pending Approval":
+        return False, 403, {
+            "message": "Your Admin registration is pending Super-Admin approval. Ask an authorized Super-Admin to approve your account."
+        }
+    if approval != "Approved" or not admin_row["is_active"]:
+        return False, 403, {"message": "Administrator account is inactive or rejected."}
+
+    jwt_ttl = get_env_int("ADMIN_JWT_TTL_SECONDS", 7200)
+    jti = secrets.token_hex(16)
+    jwt_exp = now_ep + jwt_ttl
+
+    with transaction(db_path) as conn:
+        conn.execute(
+            "UPDATE Admins SET last_login_at = datetime('now', 'localtime') WHERE admin_id = ?",
+            (admin_row["admin_id"],),
+        )
+        conn.execute(
+            """
+            INSERT INTO Admin_Sessions (jti, admin_id, expires_epoch, is_revoked)
+            VALUES (?, ?, ?, 0)
+            """,
+            (jti, admin_row["admin_id"], jwt_exp),
+        )
+
+    token = create_admin_jwt(admin_row, jti=jti, expires_epoch=jwt_exp, issued_epoch=now_ep)
+    sanitized = sanitize_user_for_display(admin_row)
+    sanitized["admin_role"] = admin_row.get("role", "admin")
+    sanitized["role"] = "admin"
+    sanitized["user_id"] = admin_row["admin_id"]
+
+    log_activity(
+        actor_id=admin_row["admin_id"],
+        actor_role="admin",
+        actor_name=admin_row["full_name"],
+        activity_type="Login Activity",
+        description=f"Administrator signed in via Name, Email ID, +91 Phone ({phone_e164[-4:]}) & Password.",
+        db_path=db_path,
+    )
+    return True, 200, {
+        "message": "Administrator login successful.",
+        "token": token,
+        "token_type": "Bearer",
+        "expires_epoch": jwt_exp,
+        "admin": sanitized,
+    }
+
+
+def register_admin_direct(
+    full_name: str,
+    email: str,
+    phone: str,
+    password: str,
+    confirm_password: str,
+    admin_code: str = "",
+    invitation_code: str = "",
+    now_epoch: Optional[int] = None,
+    db_path: Optional[str | Path] = None,
+) -> Tuple[bool, int, dict[str, Any]]:
+    """Register a new Admin with Name, Email, +91 Phone, strong bcrypt Password & Invitation/Super-Admin approval (no OTP)."""
+    ok_name, clean_name = validate_name(full_name, "Full Name")
+    if not ok_name:
+        return False, 400, {"message": clean_name}
+
+    ok_em, clean_email = validate_email(email)
+    if not ok_em:
+        return False, 400, {"message": clean_email}
+
+    ok_ph, digits_10, _ = validate_indian_phone_with_country(phone)
+    if not ok_ph:
+        return False, 400, {"message": digits_10}
+
+    raw_code = (admin_code or "").strip()
+    if raw_code:
+        ok_code, clean_code = validate_admin_code(raw_code)
+        if not ok_code:
+            return False, 400, {"message": clean_code}
+    else:
+        clean_code = f"ADM-{secrets.token_hex(3).upper()}"
+
+    ok_pw, pw_msg = validate_admin_password(password, confirm_password)
+    if not ok_pw:
+        return False, 400, {"message": pw_msg}
+
+    dup = fetch_one(
+        "SELECT admin_id FROM Admins WHERE admin_code = ? OR username = ? OR mobile = ? OR LOWER(email) = LOWER(?)",
+        (clean_code, clean_code.lower(), digits_10, clean_email),
+        db_path=db_path,
+    )
+    if dup is not None:
+        return False, 409, {"message": "An administrator with this Admin ID, Email ID, or Phone Number already exists."}
+
+    now_ep = int(now_epoch if now_epoch is not None else time.time())
+    clean_invite = (invitation_code or "").strip()
+    approval_status = "Pending Approval"
+    assigned_role = "admin"
+    invited_by_id: Optional[int] = None
+    inv_row_to_consume: Optional[int] = None
+
+    setup_key = get_env("ADMIN_SETUP_KEY")
+    if clean_invite:
+        inv_hash = _hash_invitation_code(clean_invite)
+        inv = fetch_one(
+            """
+            SELECT * FROM Admin_Invitations
+            WHERE code_hash = ? AND LOWER(invited_email) = LOWER(?) AND is_used = 0 AND expires_epoch >= ?
+            """,
+            (inv_hash, clean_email, now_ep),
+            db_path=db_path,
+        )
+        if inv is not None:
+            approval_status = "Approved"
+            assigned_role = inv["target_role"]
+            invited_by_id = inv["created_by_admin_id"]
+            inv_row_to_consume = int(inv["invitation_id"])
+        elif setup_key and hmac.compare_digest(clean_invite, setup_key):
+            approval_status = "Approved"
+        else:
+            return False, 403, {"message": "Invalid, expired, or email-mismatched Super-Admin Invitation Code."}
+
+    pw_hash = hash_password_bcrypt(password)
+    with transaction(db_path) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO Admins (
+                admin_code, full_name, username, mobile, email, password_hash,
+                role, email_verified, phone_verified, approval_status, invited_by_admin_id, is_active
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?, 1)
+            """,
+            (
+                clean_code,
+                clean_name,
+                clean_code.lower(),
+                digits_10,
+                clean_email,
+                pw_hash,
+                assigned_role,
+                approval_status,
+                invited_by_id,
+            ),
+        )
+        new_admin_id = int(cur.lastrowid)
+        if inv_row_to_consume is not None:
+            conn.execute(
+                "UPDATE Admin_Invitations SET is_used = 1, used_by_admin_id = ? WHERE invitation_id = ?",
+                (new_admin_id, inv_row_to_consume),
+            )
+
+    log_activity(
+        actor_id=new_admin_id,
+        actor_role="admin",
+        actor_name=clean_name,
+        activity_type="Admin Registration",
+        description=f"Registered Admin '{clean_code}' ({clean_email}) with status '{approval_status}'.",
+        db_path=db_path,
+    )
+    created = fetch_one("SELECT * FROM Admins WHERE admin_id = ?", (new_admin_id,), db_path=db_path)
+    out = sanitize_user_for_display(created or {})
+    out["admin_role"] = assigned_role
+    out["role"] = "admin"
+
+    msg = (
+        f"Admin '{clean_code}' registered and approved via invitation! You can now Sign In."
+        if approval_status == "Approved"
+        else f"Admin '{clean_code}' registered! Status is Pending Approval — an authorized Super-Admin must approve your account before Sign In."
+    )
+    return True, 201, {"message": msg, "approval_status": approval_status, "admin": out}
+
+
+def reset_admin_password_direct(
+    full_name: str,
+    phone: str,
+    email: str,
+    new_password: str,
+    confirm_password: str,
+    db_path: Optional[str | Path] = None,
+) -> Tuple[bool, int, dict[str, Any]]:
+    """Verify Admin Name + Registered Email + +91 Phone Number and update bcrypt password cleanly (no OTP)."""
+    ok_name, clean_name = validate_name(full_name, "Full Name")
+    if not ok_name:
+        return False, 400, {"message": clean_name}
+
+    ok_em, clean_email = validate_email(email)
+    if not ok_em:
+        return False, 400, {"message": clean_email}
+
+    ok_ph, phone_10, _ = validate_indian_phone_with_country(phone)
+    if not ok_ph:
+        return False, 400, {"message": phone_10}
+
+    ok_pw, pw_msg = validate_admin_password(new_password, confirm_password)
+    if not ok_pw:
+        return False, 400, {"message": pw_msg}
+
+    admin_row = _find_admin_by_identity(clean_name, phone_10, clean_email, db_path=db_path)
+    if admin_row is None or not admin_row["is_active"] or admin_row.get("approval_status", "Approved") != "Approved":
+        return False, 404, {"message": "No active approved administrator account matches this Name, Email ID, and Phone Number."}
+
+    new_hash = hash_password_bcrypt(new_password)
+    with transaction(db_path) as conn:
+        conn.execute(
+            "UPDATE Admins SET password_hash = ? WHERE admin_id = ?",
+            (new_hash, admin_row["admin_id"]),
+        )
+        conn.execute(
+            "UPDATE Admin_Sessions SET is_revoked = 1, revoked_at = datetime('now', 'localtime') WHERE admin_id = ? AND is_revoked = 0",
+            (admin_row["admin_id"],),
+        )
+
+    log_activity(
+        actor_id=admin_row["admin_id"],
+        actor_role="admin",
+        actor_name=admin_row["full_name"],
+        activity_type="Admin Password Reset",
+        description="Administrator password reset via verified Name, Email ID & +91 Phone Number.",
+        db_path=db_path,
+    )
+    return True, 200, {"message": "Administrator password updated successfully. You can now sign in with your new password."}
